@@ -1,0 +1,149 @@
+name: 'MCP Client Config Doctor'
+description: 'Zero-dependency Node 22 audit & auto-repair for Claude Desktop, Claude Code, Cursor, and Windsurf MCP configs across 9 checks.'
+author: 'Yibai Studio / ActionBridge Labs'
+branding:
+  icon: 'check-circle'
+  color: 'blue'
+
+inputs:
+  file:
+    description: 'Path to claude_desktop_config.json, .mcp.json, .cursor/mcp.json, or Windsurf mcp_config.json'
+    required: true
+  client:
+    description: 'Target MCP client: auto, claude-desktop, claude-code, cursor, or windsurf'
+    required: false
+    default: 'auto'
+  fix:
+    description: 'Auto-repair trailing commas and redact hardcoded secrets to ${ENV_VAR}'
+    required: false
+    default: 'false'
+  min-score:
+    description: 'Minimum passing health score (0-100)'
+    required: false
+    default: '80'
+  fail-on:
+    description: 'Fail workflow if any finding meets/exceeds severity: high, medium, low, or none'
+    required: false
+    default: 'high'
+  max-servers:
+    description: 'Maximum recommended number of MCP servers'
+    required: false
+    default: '10'
+  strict:
+    description: 'Treat any finding (including low dev notes) as a failure'
+    required: false
+    default: 'false'
+  node-version:
+    description: 'Node.js version to run the zero-dependency doctor'
+    required: false
+    default: '22'
+
+outputs:
+  score:
+    description: 'Config health score from 0 to 100'
+    value: ${{ steps.audit.outputs.score }}
+  verdict:
+    description: 'Audit verdict (PASS, WARN, or FAIL)'
+    value: ${{ steps.audit.outputs.verdict }}
+  client:
+    description: 'Detected or selected MCP client profile'
+    value: ${{ steps.audit.outputs.client }}
+  server-count:
+    description: 'Number of configured MCP servers'
+    value: ${{ steps.audit.outputs.server-count }}
+  checks-passed:
+    description: 'Number of checks passing out of 9'
+    value: ${{ steps.audit.outputs.checks-passed }}
+  findings-total:
+    description: 'Total findings detected'
+    value: ${{ steps.audit.outputs.findings-total }}
+  fixable-count:
+    description: 'Number of auto-fixable findings remaining'
+    value: ${{ steps.audit.outputs.fixable-count }}
+  fixes-applied:
+    description: 'Number of auto-fixes applied when fix=true'
+    value: ${{ steps.audit.outputs.fixes-applied }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: ${{ inputs.node-version }}
+
+    - name: Run MCP Client Config Doctor
+      id: audit
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        INPUT_FILE: ${{ inputs.file }}
+        INPUT_CLIENT: ${{ inputs.client }}
+        INPUT_FIX: ${{ inputs.fix }}
+        INPUT_MIN_SCORE: ${{ inputs.min-score }}
+        INPUT_FAIL_ON: ${{ inputs.fail-on }}
+        INPUT_MAX_SERVERS: ${{ inputs.max-servers }}
+        INPUT_STRICT: ${{ inputs.strict }}
+      run: |
+        set -euo pipefail
+
+        EXTRA_ARGS=()
+        if [ "${INPUT_FIX}" = "true" ]; then
+          EXTRA_ARGS+=("--fix")
+        fi
+        if [ "${INPUT_STRICT}" = "true" ]; then
+          EXTRA_ARGS+=("--strict")
+        fi
+
+        REPORT_FILE="$(mktemp)"
+        trap 'rm -f "$REPORT_FILE"' EXIT
+
+        set +e
+        node "${ACTION_PATH}/bin/mcp-client-config-doctor.mjs" "$INPUT_FILE" \
+          --client "$INPUT_CLIENT" \
+          --min-score "$INPUT_MIN_SCORE" \
+          --fail-on "$INPUT_FAIL_ON" \
+          --max-servers "$INPUT_MAX_SERVERS" \
+          "${EXTRA_ARGS[@]}" \
+          --format json > "$REPORT_FILE"
+        AUDIT_EXIT=$?
+        set -e
+
+        if [ "$AUDIT_EXIT" -eq 2 ]; then
+          echo "mcp-client-config-doctor failed to run (exit 2)." >&2
+          exit 2
+        fi
+
+        node --input-type=module -e '
+          import fs from "node:fs";
+          import { pathToFileURL } from "node:url";
+          const { formatReportMarkdown } = await import(pathToFileURL(process.argv[2]).href);
+
+          const report = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+          const outputPath = process.env.GITHUB_OUTPUT;
+          const summaryPath = process.env.GITHUB_STEP_SUMMARY;
+          const fixesApplied = Array.isArray(report.fixesApplied) ? report.fixesApplied.length : 0;
+
+          if (outputPath) {
+            const lines = [
+              `score=${report.score}`,
+              `verdict=${report.verdict}`,
+              `client=${report.client}`,
+              `server-count=${report.serverCount}`,
+              `checks-passed=${report.checksPassed}`,
+              `findings-total=${report.counts.total}`,
+              `fixable-count=${report.counts.fixable}`,
+              `fixes-applied=${fixesApplied}`,
+            ];
+            fs.appendFileSync(outputPath, lines.join("\n") + "\n");
+          }
+
+          const md = formatReportMarkdown(report);
+          if (summaryPath) {
+            fs.appendFileSync(summaryPath, md + "\n");
+          } else {
+            process.stdout.write(md + "\n");
+          }
+        ' "$REPORT_FILE" "${ACTION_PATH}/src/index.mjs"
+
+        exit "$AUDIT_EXIT"

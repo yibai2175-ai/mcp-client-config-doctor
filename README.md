@@ -1,0 +1,201 @@
+# mcp-client-config-doctor
+
+Zero-dependency **Node 22 ESM CLI**, library, and **GitHub Action** to diagnose and auto-repair `claude_desktop_config.json`, Claude Code `.mcp.json`, Cursor `.cursor/mcp.json`, and Windsurf `mcp_config.json` across **9 deterministic checks**.
+
+- **Zero runtime dependencies** (Node.js `>=22.0.0` builtins only)
+- **Safe `--fix` auto-repair** for trailing JSON commas and hardcoded static secrets (redacts to `${ENV_VAR}`)
+- **Client-aware guidance** for Claude Desktop, Claude Code, Cursor, and Windsurf
+- **CI-ready** with `text`, `json`, and `md` output formats, `--strict`, and exit codes `0` / `1` / `2`
+
+---
+
+## Quick Start
+
+```bash
+# Audit a config file directly
+node bin/mcp-client-config-doctor.mjs examples/clean-multi-client.json
+
+# Target a specific client profile and emit JSON
+node bin/mcp-client-config-doctor.mjs .cursor/mcp.json --client cursor --format json
+
+# Emit GitHub-flavored Markdown report
+node bin/mcp-client-config-doctor.mjs .mcp.json --format md
+
+# Auto-repair trailing commas and redact hardcoded secrets (preview first with --dry-run)
+node bin/mcp-client-config-doctor.mjs claude_desktop_config.json --fix --dry-run
+node bin/mcp-client-config-doctor.mjs claude_desktop_config.json --fix
+
+# Pipe config from stdin (audit or repair)
+cat .mcp.json | node bin/mcp-client-config-doctor.mjs - --client claude-code
+cat .mcp.json | node bin/mcp-client-config-doctor.mjs - --fix > .mcp.fixed.json
+
+# Run built-in self-test
+node bin/mcp-client-config-doctor.mjs --self-test
+```
+
+When installed globally or via `npm link`, invoke directly as `mcp-client-config-doctor`.
+
+---
+
+## The 9 Deterministic Checks
+
+| Check ID | Severity | Auto-fix | What It Detects |
+| :--- | :---: | :---: | :--- |
+| `JSON_SYNTAX_OR_TRAILING_COMMA` | `high` | Yes (commas) | Trailing commas before `}` / `]` and malformed JSON syntax that break strict MCP client parsers. |
+| `MISSING_MCPSERVERS_ROOT` | `high` | No | Missing or invalid top-level `"mcpServers"` object (including wrong keys like `"servers"` or array roots). |
+| `LEGACY_SSE_TRANSPORT` | `medium` | No | Deprecated `/sse` endpoints and `"type": "sse"` declarations; suggests Streamable HTTP (`/mcp`). |
+| `NON_HTTPS_REMOTE_URL` | `high` / `low` | No | Plaintext `http://` or `ws://` remote URLs (`low` dev note for `localhost`, `127.0.0.1`, `[::1]`). |
+| `HARDCODED_STATIC_SECRET` | `high` | Yes | Static API keys, bearer tokens, URL query secrets, basic-auth URLs, CLI flag secrets, and known token prefixes; redacts to `${ENV_VAR}` under `--fix`. |
+| `UNPINNED_NPX_STDIO` | `medium` | No | `npx` / `pnpx` / `bunx` stdio servers without an exact semver pin (e.g., missing version, `@latest`, or range). |
+| `MISSING_COMMAND_OR_URL` | `high` / `medium` | No | Server entries missing both `command` and `url`/`serverUrl`, malformed URLs, invalid `args`/`env`/`headers` types, or ambiguous `command` + `url` combos. |
+| `WINDOWS_PATH_OR_WSL_TRAP` | `medium` | No | Unescaped single backslashes in raw JSON Windows paths, mixed `/` and `\` separators, corrupted escape sequences, and `wsl.exe` / `.exe` path mismatches. |
+| `SERVER_OVERLOAD` | `medium` / `high` | No | Configs loading more than `10` MCP servers (`medium` for `11-15`, `high` for `>15`). |
+
+---
+
+## Supported MCP Clients
+
+| `--client` | Client | Common Config Path(s) |
+| :--- | :--- | :--- |
+| `claude-desktop` | Claude Desktop | `~/Library/Application Support/Claude/claude_desktop_config.json`, `%APPDATA%\Claude\claude_desktop_config.json` |
+| `claude-code` | Claude Code | `.mcp.json`, `~/.claude.json` |
+| `cursor` | Cursor | `.cursor/mcp.json`, `~/.cursor/mcp.json` |
+| `windsurf` | Windsurf | `~/.codeium/windsurf/mcp_config.json` |
+| `auto` | Auto-detect (default) | Infers from filename or config shape (`serverUrl`, `type: "http"`) |
+
+---
+
+## CLI Options & Exit Codes
+
+```text
+Usage: mcp-client-config-doctor <file|- (stdin)> [options]
+
+Options:
+  --client <name>             auto | claude-desktop | claude-code | cursor | windsurf (default: auto)
+  --fix                       Auto-repair trailing commas and redact hardcoded secrets to ${ENV_VAR}
+  --out <path>                Write repaired config to a separate path when using --fix
+  --dry-run                   Preview --fix repairs without modifying files on disk
+  --format <text|json|md>     Output format (default: text; accepts "markdown" alias)
+  --json                      Alias for --format json
+  --md, --markdown            Alias for --format md
+  --strict                    Treat any finding (including low dev notes) as FAIL (exit 1)
+  --min-score <0-100>         Minimum passing score (default: 80)
+  --fail-on <level>           Fail if finding >= high | medium | low | none (default: high)
+  --max-servers <n>           Maximum recommended MCP servers (default: 10)
+  --list-checks               Print all 9 check IDs and exit 0
+  --self-test                 Run built-in self-test suite and exit 0
+  --version                   Print version and exit 0
+  -h, --help                  Show help message
+```
+
+**Exit codes:**
+- `0` — Audit passed (`PASS`, or `WARN` without `--strict` / `--fail-on` trigger)
+- `1` — Audit failed (`score < min-score`, severity gate triggered, or unrecoverable JSON syntax error)
+- `2` — Invalid CLI arguments, missing file, or unreadable input
+
+---
+
+## What `--fix` Repairs Automatically
+
+`--fix` applies strictly safe, deterministic repairs:
+1. Removes trailing commas outside JSON string literals (`JSON_SYNTAX_OR_TRAILING_COMMA`).
+2. Redacts hardcoded secrets in `env`, `headers`, URL query parameters, embedded URL credentials, and CLI flags to `${ENV_VAR}` placeholders (`HARDCODED_STATIC_SECRET`).
+
+Structural decisions (migrating `/sse` to `/mcp`, pinning `npx` versions, normalizing Windows/WSL paths, and trimming server count) are intentionally reported with actionable instructions rather than silently rewritten.
+
+---
+
+## Sample Fixtures
+
+| Fixture | Highlights | Score & Verdict |
+| :--- | :--- | :---: |
+| [`examples/clean-multi-client.json`](examples/clean-multi-client.json) | 4 servers: Streamable HTTP `/mcp` with `${ENV_VAR}` headers + pinned `npx` stdio | **`100/100 PASS`** (`9/9`) |
+| [`examples/broken-claude-cursor.json`](examples/broken-claude-cursor.json) | 11 servers: trailing commas, unpinned `npx`, mixed Windows slash, `wsl.exe` trap, missing `command`/`url` | **`0/100 FAIL`** (`4/9`) |
+| [`examples/legacy-sse-and-secrets.json`](examples/legacy-sse-and-secrets.json) | 3 servers: `type: "sse"`, `/sse` URL, public `http://`, `localhost` dev note, synthetic static secrets | **`0/100 FAIL`** (`6/9`) |
+
+---
+
+## ESM Library Usage
+
+```js
+import fs from 'node:fs';
+import {
+  auditConfigText,
+  fixConfigText,
+  formatReportText,
+  formatReportMarkdown,
+} from './src/index.mjs';
+
+const raw = fs.readFileSync('examples/clean-multi-client.json', 'utf8');
+const report = auditConfigText(raw, {
+  source: 'examples/clean-multi-client.json',
+  client: 'claude-code',
+});
+
+console.log(report.score, report.verdict, report.checksPassed);
+console.log(formatReportText(report));
+console.log(formatReportMarkdown(report));
+
+// Optional safe auto-repair
+const fixed = fixConfigText(raw);
+if (fixed.changed) {
+  console.log(fixed.fixesApplied);
+}
+```
+
+---
+
+## GitHub Action
+
+Gate pull requests whenever MCP client configs change:
+
+```yaml
+name: MCP Client Config Doctor
+on: [push, pull_request]
+
+jobs:
+  config-doctor:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: yibai2175-ai/mcp-client-config-doctor@v1.0.0
+        with:
+          file: .mcp.json
+          client: claude-code
+          min-score: '80'
+          fail-on: high
+```
+
+Outputs exposed: `score`, `verdict`, `client`, `server-count`, `checks-passed`, `findings-total`, `fixable-count`, and `fixes-applied`. A Markdown summary table is appended to `$GITHUB_STEP_SUMMARY`.
+
+---
+
+## Free Browser Tool, Production Templates & Implementation Sprint
+
+- **Free Browser Config Doctor (no install):** [MCP Client Config Doctor](https://yibai2175-ai.github.io/tools/mcp-config-doctor/)
+- **Live Remote MCP Reference Server (ActionBridge MCP `v2.0.0`):** `https://actionbridge-mcp-hf3mflzhvq-de.a.run.app/mcp`
+- **Pack 06 `v5.0` — Production MCP OAuth 2.1 Server Templates:** [Get Pack 06 `v5.0` on Gumroad — `$19` with code `MCP19`](https://yibai4.gumroad.com/l/wzhtph)
+- **Done-For-You 48-Hour MCP Audit & OAuth 2.1 Migration Sprint (`$149`):** [Book the 48h Sprint on Gumroad](https://yibai4.gumroad.com/l/tzjabr)
+
+Related open-source tools by **Yibai Studio / ActionBridge Labs**:
+- [`mcp-security-audit`](https://github.com/yibai2175-ai/mcp-security-audit) — 10-check MCP security & tool-poisoning auditor (CLI + GitHub Action).
+- [`mcp-token-budget-guard`](https://github.com/yibai2175-ai/mcp-token-budget-guard) — 8-check MCP tool schema token-bloat auditor (CLI + GitHub Action).
+- [`mcp-rfc9728-probe`](https://github.com/yibai2175-ai/mcp-rfc9728-probe) — Probe live remote MCP servers for RFC 9728 Protected Resource Metadata and PKCE `S256`.
+- [`openapi-to-mcp-ts`](https://github.com/yibai2175-ai/openapi-to-mcp-ts) — Convert OpenAPI 3.0/3.1 specs into MCP `tools.json`, Zod schemas, and a Streamable HTTP handler.
+- [`mcp-oauth21-starter`](https://github.com/yibai2175-ai/mcp-oauth21-starter) — Minimal OAuth 2.1 + PKCE `S256` + RFC 9728 MCP starter template.
+
+---
+
+## Development
+
+```bash
+npm run check      # node --check syntax verification
+npm run self-test  # Built-in CLI self-test
+npm test           # 25-test node:test suite
+```
+
+---
+
+## License
+
+MIT © 2026 **Yibai Studio / ActionBridge Labs** (`yibai2175@gmail.com`)

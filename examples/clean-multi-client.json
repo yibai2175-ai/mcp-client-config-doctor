@@ -1,0 +1,36 @@
+{
+  "mcpServers": {
+    "actionbridge": {
+      "type": "http",
+      "url": "https://actionbridge-mcp-hf3mflzhvq-de.a.run.app/mcp",
+      "headers": {
+        "Authorization": "Bearer ${ACTIONBRIDGE_MCP_TOKEN}"
+      }
+    },
+    "memory": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "@modelcontextprotocol/server-memory@0.6.2"
+      ],
+      "env": {
+        "MEMORY_FILE_PATH": "/home/user/.mcp/memory.json"
+      }
+    },
+    "filesystem": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "@modelcontextprotocol/server-filesystem@2025.11.25",
+        "/workspace/project"
+      ]
+    },
+    "github-docs": {
+      "type": "http",
+      "url": "https://mcp.example.com/github/mcp",
+      "headers": {
+        "X-API-Key": "${GITHUB_MCP_API_KEY}"
+      }
+    }
+  }
+}

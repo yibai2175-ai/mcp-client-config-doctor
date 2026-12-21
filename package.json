@@ -1,0 +1,51 @@
+{
+  "name": "mcp-client-config-doctor",
+  "version": "1.0.0",
+  "description": "Zero-dependency Node 22 CLI, ESM library & GitHub Action to diagnose and auto-fix Claude Desktop, Cursor, Claude Code, and Windsurf MCP configs.",
+  "type": "module",
+  "license": "MIT",
+  "author": "Yibai Studio / ActionBridge Labs <yibai2175@gmail.com>",
+  "homepage": "https://github.com/yibai2175-ai/mcp-client-config-doctor#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yibai2175-ai/mcp-client-config-doctor.git"
+  },
+  "bugs": {
+    "url": "https://github.com/yibai2175-ai/mcp-client-config-doctor/issues"
+  },
+  "bin": {
+    "mcp-client-config-doctor": "./bin/mcp-client-config-doctor.mjs"
+  },
+  "exports": {
+    ".": "./src/index.mjs"
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "examples/",
+    "test/",
+    "action.yml",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "test": "node test/selftest.mjs",
+    "self-test": "node bin/mcp-client-config-doctor.mjs --self-test",
+    "check": "node --check src/index.mjs && node --check bin/mcp-client-config-doctor.mjs && node --check test/selftest.mjs"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "claude-desktop",
+    "claude-code",
+    "cursor",
+    "config-validator",
+    "nodejs",
+    "cli",
+    "github-action",
+    "devtools"
+  ]
+}

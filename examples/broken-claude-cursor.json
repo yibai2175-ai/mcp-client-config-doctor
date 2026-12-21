@@ -1,0 +1,48 @@
+{
+  "mcpServers": {
+    "broken-filesystem": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "@modelcontextprotocol/server-filesystem",
+        "C:\\Users\\demo/projects/app"
+      ]
+    },
+    "wsl-trap": {
+      "command": "wsl.exe",
+      "args": [
+        "node",
+        "C:\\tools\\mcp-server\\index.js"
+      ]
+    },
+    "missing-entry": {
+      "env": {
+        "LOG_LEVEL": "info"
+      }
+    },
+    "search-tools": {
+      "url": "https://search.example.com/mcp"
+    },
+    "docs-tools": {
+      "url": "https://docs.example.com/mcp"
+    },
+    "ci-tools": {
+      "url": "https://ci.example.com/mcp"
+    },
+    "db-tools": {
+      "url": "https://db.example.com/mcp"
+    },
+    "mail-tools": {
+      "url": "https://mail.example.com/mcp"
+    },
+    "crm-tools": {
+      "url": "https://crm.example.com/mcp"
+    },
+    "billing-tools": {
+      "url": "https://billing.example.com/mcp"
+    },
+    "analytics-tools": {
+      "url": "https://analytics.example.com/mcp",
+    },
+  }
+}
