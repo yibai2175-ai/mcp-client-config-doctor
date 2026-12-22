@@ -173,8 +173,8 @@ Outputs exposed: `score`, `verdict`, `client`, `server-count`, `checks-passed`, 
 ## Free Browser Tool, Production Templates & Implementation Sprint
 
 - **Free Browser Config Doctor (no install):** [MCP Client Config Doctor](https://yibai2175-ai.github.io/tools/mcp-config-doctor/)
-- **Live Remote MCP Reference Server (ActionBridge MCP `v2.0.0`):** `https://actionbridge-mcp-hf3mflzhvq-de.a.run.app/mcp`
-- **Pack 06 `v5.0` — Production MCP OAuth 2.1 Server Templates:** [Get Pack 06 `v5.0` on Gumroad — `$19` with code `MCP19`](https://yibai4.gumroad.com/l/wzhtph)
+- **Live Remote MCP Reference Server (ActionBridge MCP `v2.2.0` — 12 tools, 24-model `/lab v6.5`):** `https://actionbridge-mcp-hf3mflzhvq-de.a.run.app/mcp`
+- **Pack 06 `v6.0` — 22 Production MCP OAuth 2.1 Server Templates (66 Tools):** [Get Pack 06 `v6.0` on Gumroad — `$19` with code `MCP19`](https://yibai4.gumroad.com/l/wzhtph)
 - **Done-For-You 48-Hour MCP Audit & OAuth 2.1 Migration Sprint (`$149`):** [Book the 48h Sprint on Gumroad](https://yibai4.gumroad.com/l/tzjabr)
 
 Related open-source tools by **Yibai Studio / ActionBridge Labs**:
