@@ -1,11 +1,22 @@
 # mcp-client-config-doctor
 
+[![CI](https://github.com/yibai2175-ai/mcp-client-config-doctor/actions/workflows/ci.yml/badge.svg)](https://github.com/yibai2175-ai/mcp-client-config-doctor/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 Zero-dependency **Node 22 ESM CLI**, library, and **GitHub Action** to diagnose and auto-repair `claude_desktop_config.json`, Claude Code `.mcp.json`, Cursor `.cursor/mcp.json`, and Windsurf `mcp_config.json` across **9 deterministic checks**.
 
 - **Zero runtime dependencies** (Node.js `>=22.0.0` builtins only)
 - **Safe `--fix` auto-repair** for trailing JSON commas and hardcoded static secrets (redacts to `${ENV_VAR}`)
 - **Client-aware guidance** for Claude Desktop, Claude Code, Cursor, and Windsurf
 - **CI-ready** with `text`, `json`, and `md` output formats, `--strict`, and exit codes `0` / `1` / `2`
+
+---
+
+## Visual Preview & Case Study
+
+![Claude Desktop, Cursor, and Claude Code .mcp.json Config Diagnostics & Auto-Fix](https://yibai2175-ai.github.io/assets/devto/fig_5333154.png)
+
+> **See how these checks ship in production:** [48h Stripe Custom GPT to OAuth 2.1 MCP Migration Case Study](https://yibai2175-ai.github.io/case-studies/stripe-gpt-to-mcp-48h/)
 
 ---
 
