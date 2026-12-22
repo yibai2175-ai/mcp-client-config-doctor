@@ -29,8 +29,11 @@ node bin/mcp-client-config-doctor.mjs examples/clean-multi-client.json
 # Target a specific client profile and emit JSON
 node bin/mcp-client-config-doctor.mjs .cursor/mcp.json --client cursor --format json
 
-# Emit GitHub-flavored Markdown report
-node bin/mcp-client-config-doctor.mjs .mcp.json --format md
+# Emit GitHub PR-comment Markdown report (with shields.io PASS/WARN/FAIL badge)
+node bin/mcp-client-config-doctor.mjs examples/clean-multi-client.json --markdown
+
+# Preview repaired Streamable HTTP JSON without mutating the source file
+node bin/mcp-client-config-doctor.mjs examples/legacy-sse-and-secrets.json --fix-preview
 
 # Auto-repair trailing commas and redact hardcoded secrets (preview first with --dry-run)
 node bin/mcp-client-config-doctor.mjs claude_desktop_config.json --fix --dry-run
@@ -84,11 +87,12 @@ Usage: mcp-client-config-doctor <file|- (stdin)> [options]
 Options:
   --client <name>             auto | claude-desktop | claude-code | cursor | windsurf (default: auto)
   --fix                       Auto-repair trailing commas and redact hardcoded secrets to ${ENV_VAR}
+  --fix-preview               Output repaired Streamable HTTP JSON to stdout without mutating source file
   --out <path>                Write repaired config to a separate path when using --fix
   --dry-run                   Preview --fix repairs without modifying files on disk
   --format <text|json|md>     Output format (default: text; accepts "markdown" alias)
   --json                      Alias for --format json
-  --md, --markdown            Alias for --format md
+  --md, --markdown            Alias for --format md (PR-comment report with shields.io badge)
   --strict                    Treat any finding (including low dev notes) as FAIL (exit 1)
   --min-score <0-100>         Minimum passing score (default: 80)
   --fail-on <level>           Fail if finding >= high | medium | low | none (default: high)
@@ -106,13 +110,79 @@ Options:
 
 ---
 
-## What `--fix` Repairs Automatically
+## Verbatim CLI Output Examples
 
-`--fix` applies strictly safe, deterministic repairs:
+### `node bin/mcp-client-config-doctor.mjs examples/clean-multi-client.json --markdown`
+
+````markdown
+## MCP Client Config Doctor — `100/100 PASS`
+
+![MCP Config Doctor PASS](https://img.shields.io/badge/MCP%20Config%20Doctor-100%2F100%20PASS-brightgreen)
+
+- **Source:** `examples/clean-multi-client.json`
+- **Client:** Claude Code (`claude-code`)
+- **Servers:** 4 (recommended max: 10)
+- **Checks passed:** 9/9
+- **Findings:** 0 (`0` high, `0` medium, `0` low, `0` auto-fixable)
+
+| Check | Status | Issues | Auto-fix |
+| :--- | :---: | :---: | :---: |
+| `JSON_SYNTAX_OR_TRAILING_COMMA` | PASS | 0 | yes |
+| `MISSING_MCPSERVERS_ROOT` | PASS | 0 | no |
+| `LEGACY_SSE_TRANSPORT` | PASS | 0 | no |
+| `NON_HTTPS_REMOTE_URL` | PASS | 0 | no |
+| `HARDCODED_STATIC_SECRET` | PASS | 0 | yes |
+| `UNPINNED_NPX_STDIO` | PASS | 0 | no |
+| `MISSING_COMMAND_OR_URL` | PASS | 0 | no |
+| `WINDOWS_PATH_OR_WSL_TRAP` | PASS | 0 | no |
+| `SERVER_OVERLOAD` | PASS | 0 | no |
+
+> Diagnosed with [mcp-client-config-doctor](https://github.com/yibai2175-ai/mcp-client-config-doctor) · Browser tool: [EN](https://yibai2175-ai.github.io/tools/mcp-config-doctor/) · [JP](https://yibai2175-ai.github.io/jp/tools/mcp-config-doctor/)
+````
+
+### `node bin/mcp-client-config-doctor.mjs examples/legacy-sse-and-secrets.json --fix-preview`
+
+```json
+{
+  "mcpServers": {
+    "legacy-remote": {
+      "type": "http",
+      "url": "https://api.example.com/mcp?api_key=${API_KEY}",
+      "headers": {
+        "Authorization": "Bearer ${LEGACY_REMOTE_AUTHORIZATION_TOKEN}"
+      }
+    },
+    "local-dev-mcp": {
+      "url": "http://localhost:3333/mcp",
+      "type": "http"
+    },
+    "stdio-with-static-secret": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "@modelcontextprotocol/server-memory@0.6.2"
+      ],
+      "env": {
+        "OPENAI_API_KEY": "${OPENAI_API_KEY}"
+      }
+    }
+  }
+}
+```
+
+---
+
+## What `--fix` vs `--fix-preview` Repairs
+
+`--fix` (in-place or `--out`) applies strictly safe, deterministic repairs:
 1. Removes trailing commas outside JSON string literals (`JSON_SYNTAX_OR_TRAILING_COMMA`).
 2. Redacts hardcoded secrets in `env`, `headers`, URL query parameters, embedded URL credentials, and CLI flags to `${ENV_VAR}` placeholders (`HARDCODED_STATIC_SECRET`).
 
-Structural decisions (migrating `/sse` to `/mcp`, pinning `npx` versions, normalizing Windows/WSL paths, and trimming server count) are intentionally reported with actionable instructions rather than silently rewritten.
+`--fix-preview` (always non-mutating, stdout JSON only) additionally previews:
+3. Renaming top-level `"servers"` to `"mcpServers"` and removing invalid field types (`args`, `env`, `headers`, empty/malformed URLs, non-object server entries, conflicting `command` + remote URL).
+4. Migrating legacy SSE transport (`type`/`transport: "sse"`, `/sse` endpoints) to Streamable HTTP (`/mcp`, `"type": "http"`) and upgrading non-loopback `http://` / `ws://` URLs to `https://` / `wss://` (preserving `localhost` loopback for local dev).
+
+Structural choices such as pinning `npx` versions, normalizing Windows/WSL paths, and trimming server count remain reported with actionable instructions.
 
 ---
 
@@ -133,6 +203,7 @@ import fs from 'node:fs';
 import {
   auditConfigText,
   fixConfigText,
+  previewFixConfigText,
   formatReportText,
   formatReportMarkdown,
 } from './src/index.mjs';
@@ -147,11 +218,13 @@ console.log(report.score, report.verdict, report.checksPassed);
 console.log(formatReportText(report));
 console.log(formatReportMarkdown(report));
 
-// Optional safe auto-repair
+// Optional safe auto-repair or non-mutating Streamable HTTP preview
 const fixed = fixConfigText(raw);
 if (fixed.changed) {
   console.log(fixed.fixesApplied);
 }
+const preview = previewFixConfigText(raw);
+console.log(preview.text);
 ```
 
 ---
@@ -183,7 +256,7 @@ Outputs exposed: `score`, `verdict`, `client`, `server-count`, `checks-passed`, 
 
 ## Free Browser Tool, Production Templates & Implementation Sprint
 
-- **Free Browser Config Doctor (no install):** [MCP Client Config Doctor](https://yibai2175-ai.github.io/tools/mcp-config-doctor/)
+- **Free Browser Config Doctor (no install):** [MCP Client Config Doctor (EN)](https://yibai2175-ai.github.io/tools/mcp-config-doctor/) · [JP](https://yibai2175-ai.github.io/jp/tools/mcp-config-doctor/)
 - **Live Remote MCP Reference Server (ActionBridge MCP `v2.2.0` — 12 tools, 24-model `/lab v6.5`):** `https://actionbridge-mcp-hf3mflzhvq-de.a.run.app/mcp`
 - **Pack 06 `v6.0` — 22 Production MCP OAuth 2.1 Server Templates (66 Tools):** [Get Pack 06 `v6.0` on Gumroad — `$19` with code `MCP19`](https://yibai4.gumroad.com/l/wzhtph)
 - **Done-For-You 48-Hour MCP Audit & OAuth 2.1 Migration Sprint (`$149`):** [Book the 48h Sprint on Gumroad](https://yibai4.gumroad.com/l/tzjabr)
@@ -202,7 +275,7 @@ Related open-source tools by **Yibai Studio / ActionBridge Labs**:
 ```bash
 npm run check      # node --check syntax verification
 npm run self-test  # Built-in CLI self-test
-npm test           # 25-test node:test suite
+npm test           # 28-test node:test suite
 ```
 
 ---

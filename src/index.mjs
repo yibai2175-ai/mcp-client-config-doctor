@@ -1340,6 +1340,143 @@ export function auditConfig(configObj, options = {}) {
   return runChecks(configObj, null, merged);
 }
 
+function applySecretRedactions(parsed, fixesApplied) {
+  let secretRedacted = false;
+
+  if (!isPlainObject(parsed) || !isPlainObject(parsed.mcpServers)) {
+    return false;
+  }
+
+  for (const [serverName, server] of Object.entries(parsed.mcpServers)) {
+    if (!isPlainObject(server)) continue;
+
+    // Redact env secrets
+    if (isPlainObject(server.env)) {
+      for (const [envKey, envVal] of Object.entries(server.env)) {
+        const hit = detectSecretInEnvValue(envKey, envVal);
+        if (hit) {
+          const replacement = `\${${sanitizeEnvName(envKey, 'MCP_SECRET')}}`;
+          server.env[envKey] = replacement;
+          secretRedacted = true;
+          fixesApplied.push({
+            checkId: 'HARDCODED_STATIC_SECRET',
+            field: `mcpServers.${serverName}.env.${envKey}`,
+            action: `Redacted hardcoded secret to "${replacement}".`,
+          });
+        }
+      }
+    }
+
+    // Redact header secrets
+    if (isPlainObject(server.headers)) {
+      for (const [headerName, headerVal] of Object.entries(server.headers)) {
+        if (typeof headerVal !== 'string') continue;
+        const hit = detectSecretInHeaderValue(headerName, headerVal);
+        if (hit) {
+          const envName = buildSuggestedEnvVar(serverName, headerName, 'TOKEN');
+          const replacement = hit.scheme ? `${hit.scheme} \${${envName}}` : `\${${envName}}`;
+          server.headers[headerName] = replacement;
+          secretRedacted = true;
+          fixesApplied.push({
+            checkId: 'HARDCODED_STATIC_SECRET',
+            field: `mcpServers.${serverName}.headers.${headerName}`,
+            action: `Redacted hardcoded header credential to "${replacement}".`,
+          });
+        }
+      }
+    }
+
+    // Redact URL credentials and query params
+    for (const key of URL_KEYS) {
+      if (typeof server[key] !== 'string' || !server[key].trim()) continue;
+      const result = redactUrlString(server[key], serverName);
+      if (result.changed) {
+        server[key] = result.url;
+        secretRedacted = true;
+        for (const action of result.actions) {
+          fixesApplied.push({
+            checkId: 'HARDCODED_STATIC_SECRET',
+            field: `mcpServers.${serverName}.${key}`,
+            action,
+          });
+        }
+      }
+    }
+
+    // Redact CLI args secrets
+    if (Array.isArray(server.args)) {
+      for (let i = 0; i < server.args.length; i += 1) {
+        const arg = server.args[i];
+        if (typeof arg !== 'string') continue;
+
+        if (isLikelyUrlValue(arg.trim())) {
+          const result = redactUrlString(arg.trim(), serverName);
+          if (result.changed) {
+            server.args[i] = result.url;
+            secretRedacted = true;
+            for (const action of result.actions) {
+              fixesApplied.push({
+                checkId: 'HARDCODED_STATIC_SECRET',
+                field: `mcpServers.${serverName}.args[${i}]`,
+                action,
+              });
+            }
+          }
+          continue;
+        }
+
+        const flagEqMatch = arg.match(SENSITIVE_CLI_FLAG_RE);
+        if (flagEqMatch && !isPlaceholderValue(flagEqMatch[2])) {
+          const flagPrefix = arg.slice(0, arg.indexOf('=') + 1);
+          const envName = buildSuggestedEnvVar(serverName, flagEqMatch[1], 'KEY');
+          server.args[i] = `${flagPrefix}\${${envName}}`;
+          secretRedacted = true;
+          fixesApplied.push({
+            checkId: 'HARDCODED_STATIC_SECRET',
+            field: `mcpServers.${serverName}.args[${i}]`,
+            action: `Redacted CLI flag "${flagEqMatch[1]}" to "\${${envName}}".`,
+          });
+          continue;
+        }
+
+        if (SENSITIVE_CLI_NAME_RE.test(arg) && i + 1 < server.args.length && typeof server.args[i + 1] === 'string') {
+          const nextVal = server.args[i + 1];
+          if (!isPlaceholderValue(nextVal) && !nextVal.startsWith('-')) {
+            const envName = buildSuggestedEnvVar(serverName, arg.replace(/^-+/, ''), 'KEY');
+            server.args[i + 1] = `\${${envName}}`;
+            secretRedacted = true;
+            fixesApplied.push({
+              checkId: 'HARDCODED_STATIC_SECRET',
+              field: `mcpServers.${serverName}.args[${i + 1}]`,
+              action: `Redacted CLI secret after "${arg}" to "\${${envName}}".`,
+            });
+            i += 1;
+            continue;
+          }
+        }
+
+        const headerArgMatch = arg.match(/^(Authorization|X-API-Key)(\s*:\s*)(.+)$/i);
+        if (headerArgMatch) {
+          const hit = detectSecretInHeaderValue(headerArgMatch[1], headerArgMatch[3]);
+          if (hit) {
+            const envName = buildSuggestedEnvVar(serverName, headerArgMatch[1], 'TOKEN');
+            const replacement = hit.scheme ? `${hit.scheme} \${${envName}}` : `\${${envName}}`;
+            server.args[i] = `${headerArgMatch[1]}${headerArgMatch[2]}${replacement}`;
+            secretRedacted = true;
+            fixesApplied.push({
+              checkId: 'HARDCODED_STATIC_SECRET',
+              field: `mcpServers.${serverName}.args[${i}]`,
+              action: `Redacted inline header credential to "${replacement}".`,
+            });
+          }
+        }
+      }
+    }
+  }
+
+  return secretRedacted;
+}
+
 /**
  * Apply safe deterministic auto-repairs to raw MCP config text:
  * 1. Strips trailing commas outside string literals.
@@ -1372,146 +1509,304 @@ export function fixConfigText(rawText, options = {}) {
     };
   }
 
-  let secretRedacted = false;
-
-  if (isPlainObject(parsed) && isPlainObject(parsed.mcpServers)) {
-    for (const [serverName, server] of Object.entries(parsed.mcpServers)) {
-      if (!isPlainObject(server)) continue;
-
-      // Redact env secrets
-      if (isPlainObject(server.env)) {
-        for (const [envKey, envVal] of Object.entries(server.env)) {
-          const hit = detectSecretInEnvValue(envKey, envVal);
-          if (hit) {
-            const replacement = `\${${sanitizeEnvName(envKey, 'MCP_SECRET')}}`;
-            server.env[envKey] = replacement;
-            secretRedacted = true;
-            fixesApplied.push({
-              checkId: 'HARDCODED_STATIC_SECRET',
-              field: `mcpServers.${serverName}.env.${envKey}`,
-              action: `Redacted hardcoded secret to "${replacement}".`,
-            });
-          }
-        }
-      }
-
-      // Redact header secrets
-      if (isPlainObject(server.headers)) {
-        for (const [headerName, headerVal] of Object.entries(server.headers)) {
-          if (typeof headerVal !== 'string') continue;
-          const hit = detectSecretInHeaderValue(headerName, headerVal);
-          if (hit) {
-            const envName = buildSuggestedEnvVar(serverName, headerName, 'TOKEN');
-            const replacement = hit.scheme ? `${hit.scheme} \${${envName}}` : `\${${envName}}`;
-            server.headers[headerName] = replacement;
-            secretRedacted = true;
-            fixesApplied.push({
-              checkId: 'HARDCODED_STATIC_SECRET',
-              field: `mcpServers.${serverName}.headers.${headerName}`,
-              action: `Redacted hardcoded header credential to "${replacement}".`,
-            });
-          }
-        }
-      }
-
-      // Redact URL credentials and query params
-      for (const key of URL_KEYS) {
-        if (typeof server[key] !== 'string' || !server[key].trim()) continue;
-        const result = redactUrlString(server[key], serverName);
-        if (result.changed) {
-          server[key] = result.url;
-          secretRedacted = true;
-          for (const action of result.actions) {
-            fixesApplied.push({
-              checkId: 'HARDCODED_STATIC_SECRET',
-              field: `mcpServers.${serverName}.${key}`,
-              action,
-            });
-          }
-        }
-      }
-
-      // Redact CLI args secrets
-      if (Array.isArray(server.args)) {
-        for (let i = 0; i < server.args.length; i += 1) {
-          const arg = server.args[i];
-          if (typeof arg !== 'string') continue;
-
-          if (isLikelyUrlValue(arg.trim())) {
-            const result = redactUrlString(arg.trim(), serverName);
-            if (result.changed) {
-              server.args[i] = result.url;
-              secretRedacted = true;
-              for (const action of result.actions) {
-                fixesApplied.push({
-                  checkId: 'HARDCODED_STATIC_SECRET',
-                  field: `mcpServers.${serverName}.args[${i}]`,
-                  action,
-                });
-              }
-            }
-            continue;
-          }
-
-          const flagEqMatch = arg.match(SENSITIVE_CLI_FLAG_RE);
-          if (flagEqMatch && !isPlaceholderValue(flagEqMatch[2])) {
-            const flagPrefix = arg.slice(0, arg.indexOf('=') + 1);
-            const envName = buildSuggestedEnvVar(serverName, flagEqMatch[1], 'KEY');
-            server.args[i] = `${flagPrefix}\${${envName}}`;
-            secretRedacted = true;
-            fixesApplied.push({
-              checkId: 'HARDCODED_STATIC_SECRET',
-              field: `mcpServers.${serverName}.args[${i}]`,
-              action: `Redacted CLI flag "${flagEqMatch[1]}" to "\${${envName}}".`,
-            });
-            continue;
-          }
-
-          if (SENSITIVE_CLI_NAME_RE.test(arg) && i + 1 < server.args.length && typeof server.args[i + 1] === 'string') {
-            const nextVal = server.args[i + 1];
-            if (!isPlaceholderValue(nextVal) && !nextVal.startsWith('-')) {
-              const envName = buildSuggestedEnvVar(serverName, arg.replace(/^-+/, ''), 'KEY');
-              server.args[i + 1] = `\${${envName}}`;
-              secretRedacted = true;
-              fixesApplied.push({
-                checkId: 'HARDCODED_STATIC_SECRET',
-                field: `mcpServers.${serverName}.args[${i + 1}]`,
-                action: `Redacted CLI secret after "${arg}" to "\${${envName}}".`,
-              });
-              i += 1;
-              continue;
-            }
-          }
-
-          const headerArgMatch = arg.match(/^(Authorization|X-API-Key)(\s*:\s*)(.+)$/i);
-          if (headerArgMatch) {
-            const hit = detectSecretInHeaderValue(headerArgMatch[1], headerArgMatch[3]);
-            if (hit) {
-              const envName = buildSuggestedEnvVar(serverName, headerArgMatch[1], 'TOKEN');
-              const replacement = hit.scheme ? `${hit.scheme} \${${envName}}` : `\${${envName}}`;
-              server.args[i] = `${headerArgMatch[1]}${headerArgMatch[2]}${replacement}`;
-              secretRedacted = true;
-              fixesApplied.push({
-                checkId: 'HARDCODED_STATIC_SECRET',
-                field: `mcpServers.${serverName}.args[${i}]`,
-                action: `Redacted inline header credential to "${replacement}".`,
-              });
-            }
-          }
-        }
-      }
-    }
-  }
+  const secretRedacted = applySecretRedactions(parsed, fixesApplied);
 
   let finalText;
-  if (secretRedacted) {
-    finalText = `${JSON.stringify(parsed, null, 2)}\n`;
-  } else if (scan.trailingCommas.length > 0) {
+  if (secretRedacted || scan.trailingCommas.length > 0) {
     finalText = `${JSON.stringify(parsed, null, 2)}\n`;
   } else {
     finalText = sourceText;
   }
 
+  return {
+    ok: true,
+    changed: fixesApplied.length > 0,
+    text: finalText,
+    fixesApplied,
+    report: runChecks(parsed, parseConfigText(finalText), merged),
+    error: null,
+  };
+}
+
+function migrateUrlToStreamableHttp(rawUrl, serverName, fieldPath, fixesApplied) {
+  let parsedUrl;
+  try {
+    parsedUrl = new URL(rawUrl);
+  } catch {
+    return { changed: false, url: rawUrl };
+  }
+
+  let changed = false;
+
+  if (/\/sse\/?$/i.test(parsedUrl.pathname)) {
+    const oldPath = parsedUrl.pathname;
+    parsedUrl.pathname = parsedUrl.pathname.replace(/\/sse(\/?)$/i, '/mcp$1');
+    changed = true;
+    fixesApplied.push({
+      checkId: 'LEGACY_SSE_TRANSPORT',
+      field: fieldPath,
+      action: `Migrated SSE endpoint path "${oldPath}" to Streamable HTTP "${parsedUrl.pathname}".`,
+    });
+  }
+
+  if ((parsedUrl.protocol === 'http:' || parsedUrl.protocol === 'ws:') && !isLoopbackHost(parsedUrl.hostname)) {
+    const oldProto = parsedUrl.protocol;
+    parsedUrl.protocol = oldProto === 'ws:' ? 'wss:' : 'https:';
+    changed = true;
+    fixesApplied.push({
+      checkId: 'NON_HTTPS_REMOTE_URL',
+      field: fieldPath,
+      action: `Upgraded remote URL scheme from ${oldProto}// to ${parsedUrl.protocol}//.`,
+    });
+  }
+
+  const redacted = redactUrlString(parsedUrl.toString(), serverName);
+  if (redacted.changed) {
+    changed = true;
+    for (const action of redacted.actions) {
+      fixesApplied.push({
+        checkId: 'HARDCODED_STATIC_SECRET',
+        field: fieldPath,
+        action,
+      });
+    }
+  }
+
+  return { changed, url: redacted.url };
+}
+
+/**
+ * Build a non-mutating repaired Streamable HTTP MCP client config JSON preview:
+ * 1. Strips trailing commas outside string literals.
+ * 2. Normalizes top-level "servers" key to "mcpServers".
+ * 3. Fixes/removes invalid field types (args, env, headers, command, malformed URLs, non-object entries).
+ * 4. Migrates legacy SSE transport (type/transport "sse", /sse paths) to Streamable HTTP (/mcp)
+ *    and upgrades non-loopback http:// or ws:// remote URLs to https:// or wss://.
+ * 5. Redacts hardcoded static secrets in env, headers, URLs, and CLI args to ${ENV_VAR}.
+ */
+export function previewFixConfigText(rawText, options = {}) {
+  const merged = { ...DEFAULT_OPTIONS, ...options };
+  const sourceText = String(rawText ?? '').replace(/^\uFEFF/, '');
+  const scan = scanRawJson(sourceText);
+  const fixesApplied = [];
+
+  if (scan.trailingCommas.length > 0) {
+    fixesApplied.push({
+      checkId: 'JSON_SYNTAX_OR_TRAILING_COMMA',
+      field: '$',
+      action: `Removed ${scan.trailingCommas.length} trailing comma(s).`,
+    });
+  }
+
+  let parsed;
+  try {
+    parsed = JSON.parse(scan.cleanedText);
+  } catch (err) {
+    return {
+      ok: false,
+      changed: false,
+      text: sourceText,
+      fixesApplied,
+      report: null,
+      error: err,
+    };
+  }
+
+  if (!isPlainObject(parsed)) {
+    return {
+      ok: false,
+      changed: false,
+      text: sourceText,
+      fixesApplied,
+      report: null,
+      error: new Error(`Root JSON value must be an object, got ${Array.isArray(parsed) ? 'array' : typeof parsed}.`),
+    };
+  }
+
+  if (!Object.prototype.hasOwnProperty.call(parsed, 'mcpServers') && isPlainObject(parsed.servers)) {
+    parsed.mcpServers = parsed.servers;
+    delete parsed.servers;
+    fixesApplied.push({
+      checkId: 'MISSING_MCPSERVERS_ROOT',
+      field: 'servers',
+      action: 'Renamed top-level "servers" key to "mcpServers".',
+    });
+  }
+
+  if (isPlainObject(parsed.mcpServers)) {
+    for (const [serverName, server] of Object.entries(parsed.mcpServers)) {
+      if (!isPlainObject(server)) {
+        delete parsed.mcpServers[serverName];
+        fixesApplied.push({
+          checkId: 'MISSING_COMMAND_OR_URL',
+          field: `mcpServers.${serverName}`,
+          action: `Removed invalid non-object server entry "${serverName}".`,
+        });
+        continue;
+      }
+
+      // Fix invalid field types
+      if (server.command !== undefined && (typeof server.command !== 'string' || !server.command.trim())) {
+        delete server.command;
+        fixesApplied.push({
+          checkId: 'MISSING_COMMAND_OR_URL',
+          field: `mcpServers.${serverName}.command`,
+          action: 'Removed invalid or empty "command" field.',
+        });
+      }
+
+      if (server.args !== undefined) {
+        if (!Array.isArray(server.args)) {
+          delete server.args;
+          fixesApplied.push({
+            checkId: 'MISSING_COMMAND_OR_URL',
+            field: `mcpServers.${serverName}.args`,
+            action: 'Removed invalid non-array "args" field.',
+          });
+        } else {
+          const validArgs = server.args.filter((item) => typeof item === 'string');
+          if (validArgs.length !== server.args.length) {
+            server.args = validArgs;
+            fixesApplied.push({
+              checkId: 'MISSING_COMMAND_OR_URL',
+              field: `mcpServers.${serverName}.args`,
+              action: 'Removed non-string entries from "args" array.',
+            });
+          }
+        }
+      }
+
+      if (server.env !== undefined && !isPlainObject(server.env)) {
+        delete server.env;
+        fixesApplied.push({
+          checkId: 'MISSING_COMMAND_OR_URL',
+          field: `mcpServers.${serverName}.env`,
+          action: 'Removed invalid non-object "env" field.',
+        });
+      }
+
+      if (server.headers !== undefined && !isPlainObject(server.headers)) {
+        delete server.headers;
+        fixesApplied.push({
+          checkId: 'MISSING_COMMAND_OR_URL',
+          field: `mcpServers.${serverName}.headers`,
+          action: 'Removed invalid non-object "headers" field.',
+        });
+      }
+
+      // Validate/migrate direct URL fields and remove malformed ones
+      let hasValidDirectUrl = false;
+      for (const key of URL_KEYS) {
+        if (server[key] === undefined) continue;
+        if (typeof server[key] !== 'string' || !server[key].trim()) {
+          delete server[key];
+          fixesApplied.push({
+            checkId: 'MISSING_COMMAND_OR_URL',
+            field: `mcpServers.${serverName}.${key}`,
+            action: `Removed invalid or empty "${key}" field.`,
+          });
+          continue;
+        }
+        const trimmedUrl = server[key].trim();
+        if (isPlaceholderValue(trimmedUrl)) {
+          hasValidDirectUrl = true;
+          continue;
+        }
+        try {
+          new URL(trimmedUrl);
+        } catch {
+          delete server[key];
+          fixesApplied.push({
+            checkId: 'MISSING_COMMAND_OR_URL',
+            field: `mcpServers.${serverName}.${key}`,
+            action: `Removed malformed URL "${trimmedUrl}" from "${key}".`,
+          });
+          continue;
+        }
+        hasValidDirectUrl = true;
+        const migrated = migrateUrlToStreamableHttp(
+          trimmedUrl,
+          serverName,
+          `mcpServers.${serverName}.${key}`,
+          fixesApplied,
+        );
+        if (migrated.changed) {
+          server[key] = migrated.url;
+        }
+      }
+
+      // Resolve ambiguous command + URL by preferring the Streamable HTTP remote endpoint
+      if (hasValidDirectUrl && typeof server.command === 'string') {
+        delete server.command;
+        fixesApplied.push({
+          checkId: 'MISSING_COMMAND_OR_URL',
+          field: `mcpServers.${serverName}.command`,
+          action: 'Removed conflicting "command" in favor of remote Streamable HTTP URL.',
+        });
+      }
+
+      // Drop orphan args when no stdio command exists
+      if (!server.command && server.args !== undefined) {
+        delete server.args;
+        fixesApplied.push({
+          checkId: 'MISSING_COMMAND_OR_URL',
+          field: `mcpServers.${serverName}.args`,
+          action: 'Removed orphan "args" field without a stdio "command".',
+        });
+      }
+
+      // Migrate legacy SSE transport declarations to Streamable HTTP
+      const declaredType = typeof server.type === 'string' ? server.type.trim().toLowerCase() : '';
+      const declaredTransport = typeof server.transport === 'string' ? server.transport.trim().toLowerCase() : '';
+      if (declaredType === 'sse') {
+        server.type = 'http';
+        fixesApplied.push({
+          checkId: 'LEGACY_SSE_TRANSPORT',
+          field: `mcpServers.${serverName}.type`,
+          action: 'Migrated transport type from "sse" to Streamable HTTP ("http").',
+        });
+      }
+      if (declaredTransport === 'sse') {
+        delete server.transport;
+        server.type = 'http';
+        fixesApplied.push({
+          checkId: 'LEGACY_SSE_TRANSPORT',
+          field: `mcpServers.${serverName}.transport`,
+          action: 'Replaced legacy "transport": "sse" with "type": "http".',
+        });
+      }
+      if (hasValidDirectUrl && server.url && !server.type) {
+        server.type = 'http';
+        fixesApplied.push({
+          checkId: 'LEGACY_SSE_TRANSPORT',
+          field: `mcpServers.${serverName}.type`,
+          action: 'Set explicit "type": "http" for remote Streamable HTTP endpoint.',
+        });
+      }
+
+      // Migrate URLs embedded inside stdio bridge args (e.g. mcp-remote pointing to /sse)
+      if (Array.isArray(server.args)) {
+        for (let i = 0; i < server.args.length; i += 1) {
+          const arg = server.args[i];
+          if (typeof arg !== 'string' || !isLikelyUrlValue(arg.trim())) continue;
+          const migrated = migrateUrlToStreamableHttp(
+            arg.trim(),
+            serverName,
+            `mcpServers.${serverName}.args[${i}]`,
+            fixesApplied,
+          );
+          if (migrated.changed) {
+            server.args[i] = migrated.url;
+          }
+        }
+      }
+    }
+
+    // Redact remaining secrets in env, headers, and CLI args (URL secrets already redacted above)
+    applySecretRedactions(parsed, fixesApplied);
+  }
+
+  const finalText = `${JSON.stringify(parsed, null, 2)}\n`;
   return {
     ok: true,
     changed: fixesApplied.length > 0,
@@ -1601,11 +1896,17 @@ export function formatReportText(report) {
 }
 
 /**
- * Format an audit report as GitHub-flavored Markdown.
+ * Format an audit report as GitHub-flavored Markdown suitable for PR comments.
  */
 export function formatReportMarkdown(report) {
+  const badgeColor = report.verdict === 'PASS' ? 'brightgreen' : (report.verdict === 'WARN' ? 'yellow' : 'red');
+  const badgeMessage = encodeURIComponent(`${report.score}/100 ${report.verdict}`);
+  const badgeUrl = `https://img.shields.io/badge/MCP%20Config%20Doctor-${badgeMessage}-${badgeColor}`;
+
   const lines = [
     `## MCP Client Config Doctor — \`${report.score}/100 ${report.verdict}\``,
+    '',
+    `![MCP Config Doctor ${report.verdict}](${badgeUrl})`,
     '',
     `- **Source:** \`${report.source}\``,
     `- **Client:** ${report.clientLabel} (\`${report.client}\`)`,
@@ -1641,6 +1942,11 @@ export function formatReportMarkdown(report) {
       );
     }
   }
+
+  lines.push(
+    '',
+    '> Diagnosed with [mcp-client-config-doctor](https://github.com/yibai2175-ai/mcp-client-config-doctor) · Browser tool: [EN](https://yibai2175-ai.github.io/tools/mcp-config-doctor/) · [JP](https://yibai2175-ai.github.io/jp/tools/mcp-config-doctor/)',
+  );
 
   return lines.join('\n');
 }

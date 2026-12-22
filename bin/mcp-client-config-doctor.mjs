@@ -8,6 +8,7 @@ import {
   fixConfigText,
   formatReportMarkdown,
   formatReportText,
+  previewFixConfigText,
   runSelfTest,
 } from '../src/index.mjs';
 
@@ -24,11 +25,12 @@ Usage: mcp-client-config-doctor <file|- (stdin)> [options]
 Options:
   --client <name>             auto | claude-desktop | claude-code | cursor | windsurf (default: auto)
   --fix                       Auto-repair trailing commas and redact hardcoded secrets to \${ENV_VAR}
+  --fix-preview               Output repaired Streamable HTTP JSON to stdout without mutating source file
   --out <path>                Write repaired config to a separate path when using --fix
   --dry-run                   Preview --fix repairs without modifying files on disk
   --format <text|json|md>     Output format (default: text; accepts "markdown" alias)
   --json                      Alias for --format json
-  --md, --markdown            Alias for --format md
+  --md, --markdown            Alias for --format md (PR-comment report with shields.io badge)
   --strict                    Treat any finding (including low dev notes) as FAIL (exit 1)
   --min-score <0-100>         Minimum passing score (default: 80)
   --fail-on <level>           Fail if finding >= high | medium | low | none (default: high)
@@ -62,6 +64,7 @@ function parseArgs(argv) {
     file: null,
     client: 'auto',
     fix: false,
+    fixPreview: false,
     out: null,
     dryRun: false,
     format: 'text',
@@ -87,6 +90,8 @@ function parseArgs(argv) {
       opts.selfTest = true;
     } else if (arg === '--fix') {
       opts.fix = true;
+    } else if (arg === '--fix-preview') {
+      opts.fixPreview = true;
     } else if (arg === '--dry-run') {
       opts.dryRun = true;
     } else if (arg === '--strict') {
@@ -153,6 +158,12 @@ function parseArgs(argv) {
   }
   if (!Number.isFinite(opts.maxServers) || !Number.isInteger(opts.maxServers) || opts.maxServers < 1) {
     failUsage('--max-servers must be a positive integer.');
+  }
+  if (opts.fixPreview && opts.fix) {
+    failUsage('--fix-preview cannot be combined with --fix.');
+  }
+  if (opts.fixPreview && opts.out) {
+    failUsage('--fix-preview is non-mutating and cannot be combined with --out.');
   }
   if (opts.out && !opts.fix) {
     failUsage('--out can only be used together with --fix.');
@@ -236,6 +247,16 @@ function main() {
     strict: opts.strict,
     maxServers: opts.maxServers,
   };
+
+  if (opts.fixPreview) {
+    const preview = previewFixConfigText(rawText, auditOptions);
+    if (!preview.ok) {
+      process.stderr.write(`Error: Unable to build fix preview: ${preview.error.message}\n`);
+      process.exit(1);
+    }
+    process.stdout.write(preview.text);
+    process.exit(0);
+  }
 
   if (opts.fix) {
     const fixResult = fixConfigText(rawText, auditOptions);

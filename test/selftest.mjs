@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -15,6 +16,7 @@ import {
   formatReportMarkdown,
   formatReportText,
   parseConfigText,
+  previewFixConfigText,
   runSelfTest,
 } from '../src/index.mjs';
 
@@ -397,4 +399,122 @@ test('CLI --self-test, --list-checks, --version, and --help exit 0', () => {
 test('CLI binary is executable directly via shebang', () => {
   const out = execFileSync(BIN, ['--version'], { encoding: 'utf8' });
   assert.equal(out.trim(), '1.0.0');
+});
+
+test('formatReportMarkdown and CLI --markdown emit shields.io PASS/WARN/FAIL badge and check table', () => {
+  const cleanFile = path.join(EXAMPLES, 'clean-multi-client.json');
+  const passRes = runCli([cleanFile, '--markdown']);
+  assert.equal(passRes.status, 0);
+  assert.match(passRes.stdout, /img\.shields\.io\/badge\/MCP%20Config%20Doctor-100%2F100%20PASS-brightgreen/);
+  assert.match(passRes.stdout, /\| Check \| Status \| Issues \| Auto-fix \|/);
+  assert.match(passRes.stdout, /https:\/\/yibai2175-ai\.github\.io\/tools\/mcp-config-doctor\//);
+  assert.match(passRes.stdout, /https:\/\/yibai2175-ai\.github\.io\/jp\/tools\/mcp-config-doctor\//);
+
+  const localOnly = JSON.stringify({ mcpServers: { dev: { url: 'http://localhost:3000/mcp' } } });
+  const warnRes = runCli(['-', '--markdown'], { input: localOnly });
+  assert.equal(warnRes.status, 0);
+  assert.match(warnRes.stdout, /img\.shields\.io\/badge\/MCP%20Config%20Doctor-\d+%2F100%20WARN-yellow/);
+  assert.match(warnRes.stdout, /\| `NON_HTTPS_REMOTE_URL` \| FAIL \|/);
+
+  const failFile = path.join(EXAMPLES, 'legacy-sse-and-secrets.json');
+  const failRes = runCli([failFile, '--markdown']);
+  assert.equal(failRes.status, 1);
+  assert.match(failRes.stdout, /img\.shields\.io\/badge\/MCP%20Config%20Doctor-0%2F100%20FAIL-red/);
+  assert.match(failRes.stdout, /\| `LEGACY_SSE_TRANSPORT` \| FAIL \|/);
+  assert.match(failRes.stdout, /\| `HARDCODED_STATIC_SECRET` \| FAIL \|/);
+});
+
+test('previewFixConfigText migrates legacy SSE, redacts secrets, and repairs invalid fields', () => {
+  const raw = `{
+  "servers": {
+    "legacy": {
+      "transport": "sse",
+      "url": "http://api.example.com/sse?api_key=${SYNTHETIC_GH}",
+      "headers": { "Authorization": "Bearer ${SYNTHETIC_OPENAI}" },
+      "command": "node",
+      "args": ["ignored.js", 123],
+      "env": "invalid-env",
+    },
+    "ws-remote": {
+      "url": "ws://stream.example.com/sse",
+      "headers": ["bad-header"],
+    },
+    "stdio-bridge": {
+      "command": "npx",
+      "args": ["-y", "mcp-remote@0.1.15", "http://bridge.example.com/sse"],
+      "env": { "OPENAI_API_KEY": "${SYNTHETIC_OPENAI}" },
+    },
+    "bad-entry": "not-an-object",
+  },
+}`;
+  const preview = previewFixConfigText(raw);
+  assert.equal(preview.ok, true);
+  assert.equal(preview.changed, true);
+  assert.ok(!preview.text.includes(SYNTHETIC_GH));
+  assert.ok(!preview.text.includes(SYNTHETIC_OPENAI));
+  assert.ok(!preview.text.includes('%24%7B'), 'env placeholder must not be URL-encoded');
+
+  const parsed = JSON.parse(preview.text);
+  assert.equal(Object.prototype.hasOwnProperty.call(parsed, 'servers'), false);
+  assert.ok(parsed.mcpServers);
+  assert.equal(parsed.mcpServers['bad-entry'], undefined);
+
+  assert.equal(parsed.mcpServers.legacy.type, 'http');
+  assert.equal(parsed.mcpServers.legacy.transport, undefined);
+  assert.equal(parsed.mcpServers.legacy.url, 'https://api.example.com/mcp?api_key=${API_KEY}');
+  assert.equal(parsed.mcpServers.legacy.headers.Authorization, 'Bearer ${LEGACY_AUTHORIZATION_TOKEN}');
+  assert.equal(parsed.mcpServers.legacy.command, undefined);
+  assert.equal(parsed.mcpServers.legacy.args, undefined);
+  assert.equal(parsed.mcpServers.legacy.env, undefined);
+
+  assert.equal(parsed.mcpServers['ws-remote'].type, 'http');
+  assert.equal(parsed.mcpServers['ws-remote'].url, 'wss://stream.example.com/mcp');
+  assert.equal(parsed.mcpServers['ws-remote'].headers, undefined);
+
+  assert.equal(parsed.mcpServers['stdio-bridge'].args[2], 'https://bridge.example.com/mcp');
+  assert.equal(parsed.mcpServers['stdio-bridge'].env.OPENAI_API_KEY, '${OPENAI_API_KEY}');
+
+  assert.equal(preview.report.score, 100);
+  assert.equal(preview.report.verdict, 'PASS');
+});
+
+test('CLI --fix-preview outputs repaired Streamable HTTP JSON without mutating source file (SHA-256 verified)', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-doctor-preview-'));
+  try {
+    const fixtureSrc = fs.readFileSync(path.join(EXAMPLES, 'legacy-sse-and-secrets.json'), 'utf8');
+    const tmpFile = path.join(tmpDir, 'legacy.json');
+    fs.writeFileSync(tmpFile, fixtureSrc, 'utf8');
+
+    const shaBefore = crypto.createHash('sha256').update(fs.readFileSync(tmpFile)).digest('hex');
+    const res = runCli([tmpFile, '--fix-preview']);
+    const shaAfter = crypto.createHash('sha256').update(fs.readFileSync(tmpFile)).digest('hex');
+
+    assert.equal(res.status, 0);
+    assert.equal(shaAfter, shaBefore, 'source file SHA-256 must not change under --fix-preview');
+
+    const repaired = JSON.parse(res.stdout);
+    assert.equal(repaired.mcpServers['legacy-remote'].type, 'http');
+    assert.equal(repaired.mcpServers['legacy-remote'].url, 'https://api.example.com/mcp?api_key=${API_KEY}');
+    assert.equal(repaired.mcpServers['legacy-remote'].headers.Authorization, 'Bearer ${LEGACY_REMOTE_AUTHORIZATION_TOKEN}');
+    assert.equal(repaired.mcpServers['local-dev-mcp'].type, 'http');
+    assert.equal(repaired.mcpServers['local-dev-mcp'].url, 'http://localhost:3333/mcp');
+    assert.equal(repaired.mcpServers['stdio-with-static-secret'].env.OPENAI_API_KEY, '${OPENAI_API_KEY}');
+    assert.ok(!res.stdout.includes('demo_query_secret_placeholder_abcdef'));
+    assert.ok(!res.stdout.includes('demo_bearer_token_placeholder_987654'));
+    assert.ok(!res.stdout.includes('demo_static_key_placeholder_123456'));
+
+    const postAudit = auditConfigText(res.stdout);
+    assert.equal(postAudit.counts.high, 0);
+    assert.equal(postAudit.counts.medium, 0);
+    assert.equal(postAudit.findings.filter((f) => f.checkId === 'LEGACY_SSE_TRANSPORT').length, 0);
+    assert.equal(postAudit.findings.filter((f) => f.checkId === 'HARDCODED_STATIC_SECRET').length, 0);
+
+    // Reject invalid flag combinations
+    assert.equal(runCli([tmpFile, '--fix-preview', '--fix']).status, 2);
+    assert.equal(runCli([tmpFile, '--fix-preview', '--out', path.join(tmpDir, 'out.json')]).status, 2);
+    // Unrecoverable JSON syntax returns exit 1
+    assert.equal(runCli(['-', '--fix-preview'], { input: '{ broken' }).status, 1);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
