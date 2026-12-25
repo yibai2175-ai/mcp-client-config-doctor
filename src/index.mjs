@@ -146,6 +146,15 @@ export const ADVISORY_CHECKS = Object.freeze([
     cap: 0,
     description: 'Flags insecure non-loopback plaintext http:// remote MCP URLs while allowing http://localhost, http://127.0.0.1, and http://[::1].',
   },
+  {
+    id: 'SSRF_PRIVATE_REMOTE_URL',
+    title: 'Private, link-local, or cloud-metadata remote MCP URL (SSRF risk)',
+    defaultSeverity: 'high',
+    fixable: false,
+    penalty: 0, // Additive advisory check; does not alter core score or exit code rules.
+    cap: 0,
+    description: 'Flags remote MCP URLs targeting RFC 1918 private, 169.254.0.0/16 link-local, cloud metadata, RFC 6598 CGNAT (100.64.0.0/10), IPv4-mapped IPv6 (::ffff:0:0/96), RFC 6052 NAT64 (64:ff9b::/96), IPv6 ULA (fc00::/7), link-local (fe80::/10), 0.0.0.0/8, or :: while sparing explicit dev loopback (localhost, 127.0.0.1, [::1], *.localhost) and public hosts.',
+  },
 ]);
 
 export const DEFAULT_OPTIONS = Object.freeze({
@@ -268,6 +277,202 @@ function matchSecretPrefix(value) {
 function isLoopbackHost(hostname) {
   const lower = String(hostname || '').toLowerCase();
   return LOOPBACK_HOSTS.has(lower) || lower.endsWith('.localhost');
+}
+
+const CLOUD_METADATA_HOSTS = new Set([
+  'metadata.google.internal',
+  'metadata.goog',
+  'instance-data',
+]);
+
+function normalizeHostnameToken(rawHostname) {
+  let host = String(rawHostname || '').trim().toLowerCase();
+  if (!host) return '';
+  if (host.startsWith('[') && host.endsWith(']')) {
+    host = host.slice(1, -1);
+  }
+  return host.replace(/\.+$/, '');
+}
+
+function isExplicitDevLoopback(rawHostname) {
+  const host = normalizeHostnameToken(rawHostname);
+  return host === 'localhost' || host === '127.0.0.1' || host === '::1' || host.endsWith('.localhost');
+}
+
+function parseIpv4Octets(host) {
+  const parts = host.split('.');
+  if (parts.length !== 4) return null;
+  const octets = [];
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null;
+    if (part.length > 1 && part.startsWith('0')) return null;
+    const n = Number(part);
+    if (n < 0 || n > 255) return null;
+    octets.push(n);
+  }
+  return octets;
+}
+
+function classifyBlockedIpv4Octets([a, b]) {
+  if (a === 0) return 'unspecified_0_0_0_0_8';
+  if (a === 10) return 'rfc1918_10_0_0_0_8';
+  if (a === 100 && b >= 64 && b <= 127) return 'rfc6598_cgnat_100_64_0_0_10';
+  if (a === 127) return 'loopback_127_0_0_0_8';
+  if (a === 169 && b === 254) return 'link_local_169_254_0_0_16';
+  if (a === 172 && b >= 16 && b <= 31) return 'rfc1918_172_16_0_0_12';
+  if (a === 192 && b === 168) return 'rfc1918_192_168_0_0_16';
+  return null;
+}
+
+function parseIpv6Hextets(rawIpv6) {
+  const zoneIdx = rawIpv6.indexOf('%');
+  const host = zoneIdx >= 0 ? rawIpv6.slice(0, zoneIdx) : rawIpv6;
+  if (!host.includes(':')) return null;
+
+  const doubleColonParts = host.split('::');
+  if (doubleColonParts.length > 2) return null;
+
+  const parseSide = (side, allowIpv4Tail) => {
+    if (!side) return [];
+    const tokens = side.split(':');
+    const out = [];
+    for (let i = 0; i < tokens.length; i += 1) {
+      const tok = tokens[i];
+      if (!tok) return null;
+      if (allowIpv4Tail && i === tokens.length - 1 && tok.includes('.')) {
+        const octets = parseIpv4Octets(tok);
+        if (!octets) return null;
+        out.push((octets[0] << 8) | octets[1]);
+        out.push((octets[2] << 8) | octets[3]);
+      } else {
+        if (!/^[0-9a-f]{1,4}$/i.test(tok)) return null;
+        out.push(Number.parseInt(tok, 16));
+      }
+    }
+    return out;
+  };
+
+  if (doubleColonParts.length === 2) {
+    const left = parseSide(doubleColonParts[0], false);
+    const right = parseSide(doubleColonParts[1], true);
+    if (!left || !right) return null;
+    const missing = 8 - left.length - right.length;
+    if (missing < 1) return null;
+    return [...left, ...new Array(missing).fill(0), ...right];
+  }
+
+  const all = parseSide(doubleColonParts[0], true);
+  if (!all || all.length !== 8) return null;
+  return all;
+}
+
+/**
+ * Classify a hostname or IP literal against SSRF-blocked ranges:
+ * - Cloud metadata hostnames (metadata.google.internal, metadata.goog, instance-data)
+ * - IPv4: 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10 (RFC 6598 CGNAT), 127.0.0.0/8,
+ *         169.254.0.0/16 (link-local/IMDS), 172.16.0.0/12, 192.168.0.0/16
+ * - IPv6: :: (unspecified), ::1 (loopback), fc00::/7 (ULA), fe80::/10 (link-local),
+ *         ::ffff:0:0/96 (IPv4-mapped, dotted or Node 22 hex), 64:ff9b::/96 (RFC 6052 NAT64)
+ * - Localhost names: localhost, *.localhost
+ *
+ * Returns a descriptive block-reason string when blocked, or null when public/allowed.
+ */
+export function classifyBlockedSsrfHost(rawHostname) {
+  const host = normalizeHostnameToken(rawHostname);
+  if (!host) return null;
+
+  if (
+    CLOUD_METADATA_HOSTS.has(host) ||
+    host.endsWith('.metadata.google.internal') ||
+    host.endsWith('.metadata.goog')
+  ) {
+    return `cloud_metadata_host:${host}`;
+  }
+
+  if (host === 'localhost' || host.endsWith('.localhost')) {
+    return 'loopback_localhost';
+  }
+
+  const ipv4Octets = parseIpv4Octets(host);
+  if (ipv4Octets) {
+    return classifyBlockedIpv4Octets(ipv4Octets);
+  }
+
+  // Handle non-canonical numeric IPv4 forms (hex, octal, integer) via URL normalization.
+  if (/^(?:0x[0-9a-f]+|\d+)(?:\.(?:0x[0-9a-f]+|\d+)){0,3}$/.test(host)) {
+    try {
+      const normalized = new URL(`http://${host}`).hostname;
+      const normOctets = parseIpv4Octets(normalized);
+      if (normOctets) {
+        return classifyBlockedIpv4Octets(normOctets);
+      }
+    } catch {
+      // Ignore malformed numeric forms and fall through.
+    }
+  }
+
+  const hextets = parseIpv6Hextets(host);
+  if (hextets) {
+    const allZeroFirst7 =
+      hextets[0] === 0 &&
+      hextets[1] === 0 &&
+      hextets[2] === 0 &&
+      hextets[3] === 0 &&
+      hextets[4] === 0 &&
+      hextets[5] === 0 &&
+      hextets[6] === 0;
+
+    if (allZeroFirst7 && hextets[7] === 0) return 'ipv6_unspecified';
+    if (allZeroFirst7 && hextets[7] === 1) return 'ipv6_loopback';
+
+    // RFC 4193 IPv6 ULA: fc00::/7
+    if ((hextets[0] & 0xfe00) === 0xfc00) return 'ipv6_ula_fc00_7';
+
+    // RFC 4291 IPv6 link-local: fe80::/10
+    if ((hextets[0] & 0xffc0) === 0xfe80) return 'ipv6_link_local_fe80_10';
+
+    // IPv4-mapped IPv6: ::ffff:0:0/96 (both dotted and Node 22 hex forms)
+    const isIpv4Mapped =
+      hextets[0] === 0 &&
+      hextets[1] === 0 &&
+      hextets[2] === 0 &&
+      hextets[3] === 0 &&
+      hextets[4] === 0 &&
+      hextets[5] === 0xffff;
+    if (isIpv4Mapped) {
+      const embedded = [
+        (hextets[6] >> 8) & 0xff,
+        hextets[6] & 0xff,
+        (hextets[7] >> 8) & 0xff,
+        hextets[7] & 0xff,
+      ];
+      const reason = classifyBlockedIpv4Octets(embedded);
+      return reason ? `ipv4_mapped_ipv6:${reason}` : null;
+    }
+
+    // RFC 6052 Well-Known NAT64 prefix: 64:ff9b::/96
+    const isNat64 =
+      hextets[0] === 0x0064 &&
+      hextets[1] === 0xff9b &&
+      hextets[2] === 0 &&
+      hextets[3] === 0 &&
+      hextets[4] === 0 &&
+      hextets[5] === 0;
+    if (isNat64) {
+      const embedded = [
+        (hextets[6] >> 8) & 0xff,
+        hextets[6] & 0xff,
+        (hextets[7] >> 8) & 0xff,
+        hextets[7] & 0xff,
+      ];
+      const reason = classifyBlockedIpv4Octets(embedded);
+      return reason ? `nat64_64_ff9b:${reason}` : null;
+    }
+
+    return null;
+  }
+
+  return null;
 }
 
 function extractLineCol(text, index) {
@@ -840,6 +1045,8 @@ function runChecks(parsed, parseResult, options) {
   const trailingSlashHits = [];
   const nonLoopbackHttpHits = [];
   const allowedLoopbackHttp = [];
+  const ssrfPrivateHits = [];
+  const allowedSsrfLoopback = [];
 
   // Per-server checks (3, 4, 5, 6, 7, 8) + additive remote URL advisory checks
   for (const [serverName, server] of serverEntries) {
@@ -1082,6 +1289,36 @@ function runChecks(parsed, parseResult, options) {
             message: `Server "${serverName}" uses non-loopback plaintext http:// for "${parsedUrl.hostname}" (${urlInfo.key}). Only loopback hosts (localhost, 127.0.0.1, [::1]) are allowed over plaintext http://.`,
             suggestion: `Switch "${urlInfo.key}" to "${upgradedUrl}".`,
           });
+        }
+      }
+
+      // Additive check (c): SSRF_PRIVATE_REMOTE_URL (spares explicit dev loopback & public hosts; does not alter core score or exit code)
+      if (
+        parsedUrl.protocol === 'http:' ||
+        parsedUrl.protocol === 'https:' ||
+        parsedUrl.protocol === 'ws:' ||
+        parsedUrl.protocol === 'wss:'
+      ) {
+        if (isExplicitDevLoopback(parsedUrl.hostname)) {
+          allowedSsrfLoopback.push({
+            server: serverName,
+            field: `mcpServers.${serverName}.${urlInfo.key}`,
+            hostname: parsedUrl.hostname,
+            url: rawUrl,
+          });
+        } else {
+          const ssrfReason = classifyBlockedSsrfHost(parsedUrl.hostname);
+          if (ssrfReason) {
+            ssrfPrivateHits.push({
+              server: serverName,
+              field: `mcpServers.${serverName}.${urlInfo.key}`,
+              hostname: parsedUrl.hostname,
+              url: rawUrl,
+              reason: ssrfReason,
+              message: `Server "${serverName}" points to SSRF-blocked host "${parsedUrl.hostname}" (${ssrfReason}) in "${urlInfo.key}". Remote MCP clients should not connect to private, link-local, CGNAT, NAT64-private, IPv4-mapped private, unspecified, or cloud-metadata endpoints.`,
+              suggestion: `Replace "${parsedUrl.hostname}" with a public HTTPS MCP endpoint (or use explicit dev loopback localhost / 127.0.0.1 / [::1] / *.localhost for local development only).`,
+            });
+          }
         }
       }
 
@@ -1372,6 +1609,15 @@ function runChecks(parsed, parseResult, options) {
       allowedLoopback: allowedLoopbackHttp,
       findings: nonLoopbackHttpHits,
     },
+    {
+      id: 'SSRF_PRIVATE_REMOTE_URL',
+      title: 'Private, link-local, or cloud-metadata remote MCP URL (SSRF risk)',
+      status: ssrfPrivateHits.length > 0 ? 'FAIL' : 'PASS',
+      severity: 'high',
+      count: ssrfPrivateHits.length,
+      allowedLoopback: allowedSsrfLoopback,
+      findings: ssrfPrivateHits,
+    },
   ];
 
   return finalizeReport(findings, { client, serverCount, options, advisoryChecks });
@@ -1390,6 +1636,15 @@ function buildDefaultAdvisoryChecks() {
     {
       id: 'NON_LOOPBACK_HTTP_REMOTE_URL',
       title: 'Non-loopback plaintext http:// remote MCP URL',
+      status: 'PASS',
+      severity: 'high',
+      count: 0,
+      allowedLoopback: [],
+      findings: [],
+    },
+    {
+      id: 'SSRF_PRIVATE_REMOTE_URL',
+      title: 'Private, link-local, or cloud-metadata remote MCP URL (SSRF risk)',
       status: 'PASS',
       severity: 'high',
       count: 0,
@@ -2207,6 +2462,27 @@ export function runSelfTest() {
   assertCase(
     'detects NON_LOOPBACK_HTTP_REMOTE_URL while allowing loopback',
     httpCheck?.status === 'FAIL' && httpCheck.count === 1 && httpCheck.allowedLoopback.length === 3,
+  );
+
+  // Additive SSRF_PRIVATE_REMOTE_URL advisory check
+  const ssrfAdvisoryReport = auditConfigText(JSON.stringify({
+    mcpServers: {
+      cgnat: { url: 'https://100.64.0.1/mcp' },
+      imds: { url: 'http://169.254.169.254/latest/meta-data' },
+      mapped: { url: 'https://[::ffff:a9fe:a9fe]/mcp' },
+      nat64Blocked: { url: 'https://[64:ff9b::a9fe:a9fe]/mcp' },
+      nat64Public: { url: 'https://[64:ff9b::101:101]/mcp' },
+      ula: { url: 'https://[fd12::1]/mcp' },
+      linkLocal: { url: 'https://[fe80::1]/mcp' },
+      metaHost: { url: 'https://metadata.google.internal/computeMetadata/v1' },
+      devLoop: { url: 'http://dev.localhost:3000/mcp' },
+      publicOk: { url: 'https://mcp.example.com/mcp' },
+    },
+  }));
+  const ssrfCheck = ssrfAdvisoryReport.advisoryChecks?.find((c) => c.id === 'SSRF_PRIVATE_REMOTE_URL');
+  assertCase(
+    'detects SSRF_PRIVATE_REMOTE_URL while sparing dev loopback and public hosts',
+    ssrfCheck?.status === 'FAIL' && ssrfCheck.count === 7 && ssrfCheck.allowedLoopback.length === 1,
   );
 
   const passed = results.filter((r) => r.ok).length;

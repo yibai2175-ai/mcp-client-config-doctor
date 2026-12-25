@@ -67,12 +67,13 @@ When installed globally or via `npm link`, invoke directly as `mcp-client-config
 
 ### Additive Remote URL Advisory Checks (`advisoryChecks` / `warnings`)
 
-In addition to the 9 core checks above (kept 100% backward-compatible in `CHECKS` and `checksTotal: 9`), remote URL entries across `url`, `serverUrl`, `httpUrl`, `baseUrl`, `endpoint`, and URL `args` are evaluated by two deterministic advisory checks:
+In addition to the 9 core checks above (kept 100% backward-compatible in `CHECKS` and `checksTotal: 9`), remote URL entries across `url`, `serverUrl`, `httpUrl`, `baseUrl`, `endpoint`, and URL `args` are evaluated by three deterministic advisory checks:
 
 | Advisory Check ID | Severity | Auto-fix | What It Detects |
 | :--- | :---: | :---: | :--- |
 | `TRAILING_SLASH_REMOTE_URL` | `medium` (`WARN`) | No | Remote MCP URLs with a trailing slash (e.g. `https://.../mcp/`), warning about `307` HTTP downgrade redirects and duplicate sessions observed in `26/36 = 72.2%` of live servers. |
 | `NON_LOOPBACK_HTTP_REMOTE_URL` | `high` (`FAIL`) | No | Non-loopback plaintext `http://` remote MCP URLs (allows `http://localhost`, `http://127.0.0.1`, and `http://[::1]`). Uses core `NON_HTTPS_REMOTE_URL` for score penalty (zero double-counting). |
+| `SSRF_PRIVATE_REMOTE_URL` | `high` (`FAIL`) | No | Remote MCP URLs targeting non-loopback RFC 1918 private space, `169.254.0.0/16` link-local/IMDS, cloud metadata hostnames (`metadata.google.internal`, `metadata.goog`, `instance-data`), RFC 6598 CGNAT (`100.64.0.0/10`), IPv4-mapped IPv6 (`::ffff:0:0/96`, dotted or Node 22 hex), RFC 6052 NAT64 (`64:ff9b::/96`), IPv6 ULA (`fc00::/7`), IPv6 link-local (`fe80::/10`), `0.0.0.0/8`, or `::` (via `classifyBlockedSsrfHost`). Spares explicit dev loopback (`localhost`, `127.0.0.1`, `[::1]`, `*.localhost`) and public hosts. Additive only — does not alter core score or exit code rules. |
 
 ---
 
@@ -285,7 +286,7 @@ Related open-source tools by **Yibai Studio / ActionBridge Labs**:
 ```bash
 npm run check      # node --check syntax verification
 npm run self-test  # Built-in CLI self-test
-npm test           # 31-test node:test suite
+npm test           # 40-test node:test suite
 ```
 
 ---

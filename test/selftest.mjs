@@ -12,6 +12,7 @@ import {
   VERSION,
   auditConfig,
   auditConfigText,
+  classifyBlockedSsrfHost,
   detectClient,
   fixConfigText,
   formatReportMarkdown,
@@ -520,10 +521,10 @@ test('CLI --fix-preview outputs repaired Streamable HTTP JSON without mutating s
   }
 });
 
-test('exports ADVISORY_CHECKS with TRAILING_SLASH_REMOTE_URL and NON_LOOPBACK_HTTP_REMOTE_URL', () => {
+test('exports ADVISORY_CHECKS with TRAILING_SLASH_REMOTE_URL, NON_LOOPBACK_HTTP_REMOTE_URL, and SSRF_PRIVATE_REMOTE_URL', () => {
   assert.deepEqual(
     ADVISORY_CHECKS.map((c) => c.id),
-    ['TRAILING_SLASH_REMOTE_URL', 'NON_LOOPBACK_HTTP_REMOTE_URL'],
+    ['TRAILING_SLASH_REMOTE_URL', 'NON_LOOPBACK_HTTP_REMOTE_URL', 'SSRF_PRIVATE_REMOTE_URL'],
   );
 });
 
@@ -627,4 +628,152 @@ test('NON_LOOPBACK_HTTP_REMOTE_URL flags remote http:// across url/serverUrl/end
   assert.equal(loopAdvisory.allowedLoopback.length, 3);
   assert.deepEqual(loopbackOnly.warnings, []);
 });
+
+test('classifyBlockedSsrfHost blocks RFC 1918, link-local, CGNAT, 0.0.0.0/8, and 127.0.0.0/8', () => {
+  assert.match(classifyBlockedSsrfHost('10.0.0.1'), /rfc1918/);
+  assert.match(classifyBlockedSsrfHost('172.16.0.1'), /rfc1918/);
+  assert.match(classifyBlockedSsrfHost('172.31.255.255'), /rfc1918/);
+  assert.match(classifyBlockedSsrfHost('192.168.1.10'), /rfc1918/);
+  assert.match(classifyBlockedSsrfHost('169.254.169.254'), /link_local/);
+  assert.match(classifyBlockedSsrfHost('100.64.0.1'), /cgnat/);
+  assert.match(classifyBlockedSsrfHost('100.127.255.255'), /cgnat/);
+  assert.match(classifyBlockedSsrfHost('0.0.0.0'), /unspecified/);
+  assert.match(classifyBlockedSsrfHost('0.1.2.3'), /unspecified/);
+  assert.match(classifyBlockedSsrfHost('127.0.0.1'), /loopback/);
+  assert.match(classifyBlockedSsrfHost('127.0.0.2'), /loopback/);
+});
+
+test('classifyBlockedSsrfHost blocks cloud metadata hostnames including trailing-dot and case variants', () => {
+  assert.match(classifyBlockedSsrfHost('metadata.google.internal'), /cloud_metadata_host/);
+  assert.match(classifyBlockedSsrfHost('METADATA.GOOGLE.INTERNAL.'), /cloud_metadata_host/);
+  assert.match(classifyBlockedSsrfHost('sub.metadata.google.internal'), /cloud_metadata_host/);
+  assert.match(classifyBlockedSsrfHost('metadata.goog'), /cloud_metadata_host/);
+  assert.match(classifyBlockedSsrfHost('instance-data'), /cloud_metadata_host/);
+  assert.match(classifyBlockedSsrfHost('instance-data.'), /cloud_metadata_host/);
+});
+
+test('classifyBlockedSsrfHost blocks Node 22 hex and dotted IPv4-mapped IPv6 (::ffff:0:0/96)', () => {
+  assert.match(classifyBlockedSsrfHost('[::ffff:a9fe:a9fe]'), /ipv4_mapped_ipv6:link_local/);
+  assert.match(classifyBlockedSsrfHost('[::ffff:169.254.169.254]'), /ipv4_mapped_ipv6:link_local/);
+  assert.match(classifyBlockedSsrfHost('0:0:0:0:0:ffff:a9fe:a9fe'), /ipv4_mapped_ipv6:link_local/);
+  assert.match(classifyBlockedSsrfHost('[::ffff:7f00:1]'), /ipv4_mapped_ipv6:loopback/);
+  assert.match(classifyBlockedSsrfHost('[::ffff:127.0.0.1]'), /ipv4_mapped_ipv6:loopback/);
+  assert.match(classifyBlockedSsrfHost('[::ffff:c0a8:0101]'), /ipv4_mapped_ipv6:rfc1918/);
+  assert.equal(classifyBlockedSsrfHost('[::ffff:101:101]'), null);
+});
+
+test('classifyBlockedSsrfHost blocks RFC 6052 NAT64 private/metadata and spares public NAT64', () => {
+  assert.match(classifyBlockedSsrfHost('[64:ff9b::a9fe:a9fe]'), /nat64_64_ff9b:link_local/);
+  assert.match(classifyBlockedSsrfHost('[64:ff9b::169.254.169.254]'), /nat64_64_ff9b:link_local/);
+  assert.match(classifyBlockedSsrfHost('[64:ff9b::100.64.0.1]'), /nat64_64_ff9b:rfc6598_cgnat/);
+  assert.match(classifyBlockedSsrfHost('[64:ff9b::10.0.0.1]'), /nat64_64_ff9b:rfc1918/);
+  assert.match(classifyBlockedSsrfHost('[64:ff9b::7f00:1]'), /nat64_64_ff9b:loopback/);
+  assert.equal(classifyBlockedSsrfHost('[64:ff9b::101:101]'), null);
+});
+
+test('classifyBlockedSsrfHost blocks IPv6 ULA, link-local, unspecified, and loopback', () => {
+  assert.match(classifyBlockedSsrfHost('[fc00::1]'), /ipv6_ula/);
+  assert.match(classifyBlockedSsrfHost('[fd12::1]'), /ipv6_ula/);
+  assert.match(classifyBlockedSsrfHost('[fe80::1]'), /ipv6_link_local/);
+  assert.match(classifyBlockedSsrfHost('[febf::1]'), /ipv6_link_local/);
+  assert.match(classifyBlockedSsrfHost('fe80::1%eth0'), /ipv6_link_local/);
+  assert.match(classifyBlockedSsrfHost('[::]'), /ipv6_unspecified/);
+  assert.match(classifyBlockedSsrfHost('[::1]'), /ipv6_loopback/);
+  assert.equal(classifyBlockedSsrfHost('[fec0::1]'), null);
+});
+
+test('classifyBlockedSsrfHost handles non-canonical numeric IPv4 forms and spares public hosts', () => {
+  assert.match(classifyBlockedSsrfHost('0x7f000001'), /loopback/);
+  assert.match(classifyBlockedSsrfHost('2852039166'), /link_local/);
+  assert.equal(classifyBlockedSsrfHost('mcp.example.com'), null);
+  assert.equal(classifyBlockedSsrfHost('100.63.255.254'), null);
+  assert.equal(classifyBlockedSsrfHost('100.128.0.0'), null);
+  assert.equal(classifyBlockedSsrfHost('172.32.0.1'), null);
+  assert.equal(classifyBlockedSsrfHost('localhost.evil.example'), null);
+  assert.equal(classifyBlockedSsrfHost('1.1.1.1'), null);
+  assert.equal(classifyBlockedSsrfHost('[2001:4860:4860::8888]'), null);
+  assert.equal(classifyBlockedSsrfHost('[64:ff9b::101:101]'), null);
+});
+
+test('SSRF_PRIVATE_REMOTE_URL flags required blocked vectors across URL fields and args', () => {
+  const report = auditConfig({
+    mcpServers: {
+      cgnat: { url: 'https://100.64.0.1/mcp' },
+      imds: { serverUrl: 'http://169.254.169.254/latest/meta-data' },
+      mappedHex: { endpoint: 'https://[::ffff:a9fe:a9fe]/mcp' },
+      nat64Blocked: { httpUrl: 'https://[64:ff9b::a9fe:a9fe]/mcp' },
+      ula: { baseUrl: 'https://[fd12::1]/mcp' },
+      linkLocal: { url: 'https://[fe80::1]/mcp' },
+      metaHost: { command: 'npx', args: ['-y', 'mcp-remote@0.1.15', 'https://metadata.google.internal/computeMetadata/v1'] },
+      zeroNet: { url: 'https://0.0.0.0/mcp' },
+      unspecV6: { url: 'https://[::]/mcp' },
+      mappedLoop: { url: 'https://[::ffff:127.0.0.1]/mcp' },
+      rfc1918: { url: 'wss://192.168.1.50/mcp' },
+    },
+  });
+
+  const ssrf = report.advisoryChecks.find((c) => c.id === 'SSRF_PRIVATE_REMOTE_URL');
+  assert.equal(ssrf.status, 'FAIL');
+  assert.equal(ssrf.severity, 'high');
+  assert.equal(ssrf.count, 11);
+  assert.ok(report.warnings.includes('SSRF_PRIVATE_REMOTE_URL'));
+  assert.deepEqual(
+    ssrf.findings.map((h) => h.server).sort(),
+    ['cgnat', 'imds', 'linkLocal', 'mappedHex', 'mappedLoop', 'metaHost', 'nat64Blocked', 'rfc1918', 'ula', 'unspecV6', 'zeroNet'],
+  );
+});
+
+test('SSRF_PRIVATE_REMOTE_URL spares explicit dev loopback and public hosts', () => {
+  const report = auditConfig({
+    mcpServers: {
+      loopName: { url: 'http://localhost:3000/mcp' },
+      loopV4: { serverUrl: 'http://127.0.0.1:8080/mcp' },
+      loopV6: { endpoint: 'http://[::1]:9000/mcp' },
+      loopSub: { url: 'http://dev.localhost:4000/mcp' },
+      pubHost: { url: 'https://mcp.example.com/mcp' },
+      pubCgnatEdge: { url: 'https://100.63.255.254/mcp' },
+      pubNat64: { url: 'https://[64:ff9b::101:101]/mcp' },
+    },
+  });
+
+  const ssrf = report.advisoryChecks.find((c) => c.id === 'SSRF_PRIVATE_REMOTE_URL');
+  assert.equal(ssrf.status, 'PASS');
+  assert.equal(ssrf.count, 0);
+  assert.deepEqual(
+    ssrf.allowedLoopback.map((entry) => entry.server).sort(),
+    ['loopName', 'loopSub', 'loopV4', 'loopV6'],
+  );
+  assert.ok(!report.warnings.includes('SSRF_PRIVATE_REMOTE_URL'));
+  assert.deepEqual(report.warnings, []);
+});
+
+test('SSRF_PRIVATE_REMOTE_URL preserves core score, findings, checksTotal, and CLI exit code', () => {
+  const ssrfHttpsOnly = JSON.stringify({
+    mcpServers: {
+      imds: { url: 'https://169.254.169.254/mcp' },
+      cgnat: { url: 'https://100.64.0.1/mcp' },
+      meta: { url: 'https://metadata.google.internal/mcp' },
+    },
+  });
+
+  const res = runCli(['-', '--format', 'json'], { input: ssrfHttpsOnly });
+  assert.equal(res.status, 0, 'advisory SSRF check must not alter core CLI exit code');
+  const report = JSON.parse(res.stdout);
+  assert.equal(report.score, 100);
+  assert.equal(report.verdict, 'PASS');
+  assert.equal(report.checksTotal, 9);
+  assert.equal(report.checksPassed, 9);
+  assert.equal(report.counts.total, 0);
+  assert.equal(report.findings.length, 0);
+  assert.ok(report.warnings.includes('SSRF_PRIVATE_REMOTE_URL'));
+  assert.equal(report.advisoryChecks.find((c) => c.id === 'SSRF_PRIVATE_REMOTE_URL').status, 'FAIL');
+  assert.equal(report.advisoryChecks.find((c) => c.id === 'SSRF_PRIVATE_REMOTE_URL').count, 3);
+
+  const textOut = formatReportText(report);
+  const mdOut = formatReportMarkdown(report);
+  assert.match(textOut, /SSRF_PRIVATE_REMOTE_URL/);
+  assert.match(mdOut, /### Remote URL Advisory Checks/);
+  assert.match(mdOut, /`SSRF_PRIVATE_REMOTE_URL`/);
+});
+
 
