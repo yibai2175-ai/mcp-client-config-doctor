@@ -127,6 +127,27 @@ export const CHECKS = Object.freeze([
   },
 ]);
 
+export const ADVISORY_CHECKS = Object.freeze([
+  {
+    id: 'TRAILING_SLASH_REMOTE_URL',
+    title: 'Trailing-slash remote MCP URL',
+    defaultSeverity: 'medium',
+    fixable: false,
+    penalty: 10,
+    cap: 20,
+    description: 'Warns on trailing-slash remote MCP URLs (e.g. /mcp/) that trigger 307 HTTP downgrade redirects and duplicate sessions (observed in 26/36 = 72.2% of live servers).',
+  },
+  {
+    id: 'NON_LOOPBACK_HTTP_REMOTE_URL',
+    title: 'Non-loopback plaintext http:// remote MCP URL',
+    defaultSeverity: 'high',
+    fixable: false,
+    penalty: 0, // Core NON_HTTPS_REMOTE_URL applies the high-severity penalty without double-counting.
+    cap: 0,
+    description: 'Flags insecure non-loopback plaintext http:// remote MCP URLs while allowing http://localhost, http://127.0.0.1, and http://[::1].',
+  },
+]);
+
 export const DEFAULT_OPTIONS = Object.freeze({
   client: 'auto',
   maxServers: 10,
@@ -143,8 +164,8 @@ const SEVERITY_RANK = Object.freeze({
   high: 3,
 });
 
-const CHECK_MAP = new Map(CHECKS.map((check) => [check.id, check]));
-const URL_KEYS = ['url', 'serverUrl', 'httpUrl', 'baseUrl'];
+const CHECK_MAP = new Map([...CHECKS, ...ADVISORY_CHECKS].map((check) => [check.id, check]));
+const URL_KEYS = ['url', 'serverUrl', 'httpUrl', 'baseUrl', 'endpoint'];
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
 const NPX_BINARIES = new Set(['npx', 'npx.cmd', 'npx.exe', 'pnpx', 'bunx']);
 const NPX_VALUE_FLAGS = new Set(['-p', '--package', '-c', '--call', '--node-options', '--cache']);
@@ -816,7 +837,11 @@ function runChecks(parsed, parseResult, options) {
     Boolean(parseResult?.rawWindowsEscapes?.length) ||
     /[A-Za-z]:\\/.test(JSON.stringify(parsed.mcpServers));
 
-  // Per-server checks (3, 4, 5, 6, 7, 8)
+  const trailingSlashHits = [];
+  const nonLoopbackHttpHits = [];
+  const allowedLoopbackHttp = [];
+
+  // Per-server checks (3, 4, 5, 6, 7, 8) + additive remote URL advisory checks
   for (const [serverName, server] of serverEntries) {
     if (!isPlainObject(server)) {
       pushFinding(
@@ -842,7 +867,7 @@ function runChecks(parsed, parseResult, options) {
       pushFinding(
         'MISSING_COMMAND_OR_URL',
         'high',
-        `Server "${serverName}" is missing both a stdio "command" and a remote "url"/"serverUrl".`,
+        `Server "${serverName}" is missing both a stdio "command" and a remote "url"/"serverUrl"/"endpoint".`,
         {
           server: serverName,
           field: `mcpServers.${serverName}`,
@@ -1002,6 +1027,61 @@ function runChecks(parsed, parseResult, options) {
               meta: { loopback: false, protocol: parsedUrl.protocol },
             },
           );
+        }
+      }
+
+      // Additive check (a): TRAILING_SLASH_REMOTE_URL
+      if (
+        (parsedUrl.protocol === 'http:' || parsedUrl.protocol === 'https:' || parsedUrl.protocol === 'ws:' || parsedUrl.protocol === 'wss:') &&
+        parsedUrl.pathname.length > 1 &&
+        parsedUrl.pathname.endsWith('/')
+      ) {
+        const canonicalPath = parsedUrl.pathname.replace(/\/+$/, '') || '/';
+        const canonicalUrl = `${parsedUrl.origin}${canonicalPath}${parsedUrl.search}${parsedUrl.hash}`;
+        const findingMsg = `Server "${serverName}" uses a trailing-slash remote MCP URL "${parsedUrl.origin}${parsedUrl.pathname}" in "${urlInfo.key}". Trailing slashes can trigger 307 HTTP downgrade redirects and duplicate sessions (observed in 26/36 = 72.2% of live servers).`;
+        const suggestion = `Strip the trailing slash (use "${canonicalUrl}") to avoid 307 HTTP downgrade redirects and duplicate MCP sessions.`;
+        trailingSlashHits.push({
+          server: serverName,
+          field: `mcpServers.${serverName}.${urlInfo.key}`,
+          url: rawUrl,
+          canonicalUrl,
+          message: findingMsg,
+          suggestion,
+        });
+        pushFinding('TRAILING_SLASH_REMOTE_URL', 'medium', findingMsg, {
+          server: serverName,
+          field: `mcpServers.${serverName}.${urlInfo.key}`,
+          fixable: false,
+          suggestion,
+          meta: {
+            trailingSlash: true,
+            canonicalUrl,
+            observedRate: '26/36 (72.2%)',
+            advisory: true,
+          },
+        });
+      }
+
+      // Additive check (b): NON_LOOPBACK_HTTP_REMOTE_URL (allows localhost, 127.0.0.1, [::1])
+      if (parsedUrl.protocol === 'http:') {
+        if (isLoopbackHost(parsedUrl.hostname)) {
+          allowedLoopbackHttp.push({
+            server: serverName,
+            field: `mcpServers.${serverName}.${urlInfo.key}`,
+            hostname: parsedUrl.hostname,
+            url: rawUrl,
+          });
+        } else {
+          const upgradedUrl = `https://${parsedUrl.host}${parsedUrl.pathname}${parsedUrl.search}${parsedUrl.hash}`;
+          nonLoopbackHttpHits.push({
+            server: serverName,
+            field: `mcpServers.${serverName}.${urlInfo.key}`,
+            hostname: parsedUrl.hostname,
+            url: rawUrl,
+            suggestedUrl: upgradedUrl,
+            message: `Server "${serverName}" uses non-loopback plaintext http:// for "${parsedUrl.hostname}" (${urlInfo.key}). Only loopback hosts (localhost, 127.0.0.1, [::1]) are allowed over plaintext http://.`,
+            suggestion: `Switch "${urlInfo.key}" to "${upgradedUrl}".`,
+          });
         }
       }
 
@@ -1274,10 +1354,52 @@ function runChecks(parsed, parseResult, options) {
     }
   }
 
-  return finalizeReport(findings, { client, serverCount, options });
+  const advisoryChecks = [
+    {
+      id: 'TRAILING_SLASH_REMOTE_URL',
+      title: 'Trailing-slash remote MCP URL',
+      status: trailingSlashHits.length > 0 ? 'WARN' : 'PASS',
+      severity: 'medium',
+      count: trailingSlashHits.length,
+      findings: trailingSlashHits,
+    },
+    {
+      id: 'NON_LOOPBACK_HTTP_REMOTE_URL',
+      title: 'Non-loopback plaintext http:// remote MCP URL',
+      status: nonLoopbackHttpHits.length > 0 ? 'FAIL' : 'PASS',
+      severity: 'high',
+      count: nonLoopbackHttpHits.length,
+      allowedLoopback: allowedLoopbackHttp,
+      findings: nonLoopbackHttpHits,
+    },
+  ];
+
+  return finalizeReport(findings, { client, serverCount, options, advisoryChecks });
 }
 
-function finalizeReport(findings, { client, serverCount, options, parseError = false }) {
+function buildDefaultAdvisoryChecks() {
+  return [
+    {
+      id: 'TRAILING_SLASH_REMOTE_URL',
+      title: 'Trailing-slash remote MCP URL',
+      status: 'PASS',
+      severity: 'medium',
+      count: 0,
+      findings: [],
+    },
+    {
+      id: 'NON_LOOPBACK_HTTP_REMOTE_URL',
+      title: 'Non-loopback plaintext http:// remote MCP URL',
+      status: 'PASS',
+      severity: 'high',
+      count: 0,
+      allowedLoopback: [],
+      findings: [],
+    },
+  ];
+}
+
+function finalizeReport(findings, { client, serverCount, options, parseError = false, advisoryChecks = null }) {
   const counts = { total: findings.length, high: 0, medium: 0, low: 0, fixable: 0 };
   const failingCheckIds = new Set();
 
@@ -1286,7 +1408,9 @@ function finalizeReport(findings, { client, serverCount, options, parseError = f
     else if (f.severity === 'medium') counts.medium += 1;
     else counts.low += 1;
     if (f.fixable) counts.fixable += 1;
-    failingCheckIds.add(f.checkId);
+    if (CHECKS.some((c) => c.id === f.checkId)) {
+      failingCheckIds.add(f.checkId);
+    }
   }
 
   const score = parseError ? 0 : calculateScore(findings);
@@ -1304,6 +1428,10 @@ function finalizeReport(findings, { client, serverCount, options, parseError = f
   });
 
   const checksPassed = CHECKS.length - failingCheckIds.size;
+  const resolvedAdvisoryChecks = Array.isArray(advisoryChecks) ? advisoryChecks : buildDefaultAdvisoryChecks();
+  const warnings = resolvedAdvisoryChecks
+    .filter((check) => check.status !== 'PASS')
+    .map((check) => check.id);
 
   return {
     tool: 'mcp-client-config-doctor',
@@ -1319,6 +1447,8 @@ function finalizeReport(findings, { client, serverCount, options, parseError = f
     checksPassed,
     counts,
     checks: checkSummary,
+    advisoryChecks: resolvedAdvisoryChecks,
+    warnings,
     findings,
   };
 }
@@ -1892,6 +2022,19 @@ export function formatReportText(report) {
     lines.push('', 'All 9 MCP client config checks passed.');
   }
 
+  const flaggedAdvisory = Array.isArray(report.advisoryChecks)
+    ? report.advisoryChecks.filter((c) => c.status !== 'PASS')
+    : [];
+  if (flaggedAdvisory.length > 0) {
+    lines.push('', 'Remote URL advisory checks:');
+    for (const check of flaggedAdvisory) {
+      lines.push(`  [${check.status}] ${check.id} (${check.count} issue(s))`);
+      for (const hit of check.findings || []) {
+        lines.push(`           ${hit.field}: ${hit.message}`);
+      }
+    }
+  }
+
   return lines.join('\n');
 }
 
@@ -1943,6 +2086,20 @@ export function formatReportMarkdown(report) {
     }
   }
 
+  const flaggedAdvisory = Array.isArray(report.advisoryChecks)
+    ? report.advisoryChecks.filter((c) => c.status !== 'PASS')
+    : [];
+  if (flaggedAdvisory.length > 0) {
+    const esc = (s) => String(s || '').replace(/\|/g, '\\|').replace(/\n/g, ' ');
+    lines.push('', '### Remote URL Advisory Checks', '');
+    lines.push('| Check | Status | Severity | Issues | Detail |');
+    lines.push('| :--- | :---: | :---: | :---: | :--- |');
+    for (const check of flaggedAdvisory) {
+      const detail = (check.findings || []).map((h) => `${h.field}: ${h.message}`).join('; ');
+      lines.push(`| \`${check.id}\` | ${check.status} | ${check.severity.toUpperCase()} | ${check.count} | ${esc(detail)} |`);
+    }
+  }
+
   lines.push(
     '',
     '> Diagnosed with [mcp-client-config-doctor](https://github.com/yibai2175-ai/mcp-client-config-doctor) · Browser tool: [EN](https://yibai2175-ai.github.io/tools/mcp-config-doctor/) · [JP](https://yibai2175-ai.github.io/jp/tools/mcp-config-doctor/)',
@@ -1952,7 +2109,7 @@ export function formatReportMarkdown(report) {
 }
 
 /**
- * Built-in deterministic self-test verifying all 9 checks and --fix repairs.
+ * Built-in deterministic self-test verifying all 9 checks, additive remote URL advisory checks, and --fix repairs.
  */
 export function runSelfTest() {
   const results = [];
@@ -2033,6 +2190,24 @@ export function runSelfTest() {
   assertCase('detects MISSING_COMMAND_OR_URL', structReport.findings.some((f) => f.checkId === 'MISSING_COMMAND_OR_URL'));
   assertCase('detects WINDOWS_PATH_OR_WSL_TRAP', structReport.findings.some((f) => f.checkId === 'WINDOWS_PATH_OR_WSL_TRAP'));
   assertCase('detects SERVER_OVERLOAD', structReport.findings.some((f) => f.checkId === 'SERVER_OVERLOAD'));
+
+  // Additive remote URL advisory checks: trailing slash + non-loopback http:// (with loopback allowlist)
+  const remoteAdvisoryReport = auditConfigText(JSON.stringify({
+    mcpServers: {
+      trailing: { endpoint: 'https://api.example.com/mcp/' },
+      insecure: { serverUrl: 'http://remote.example.com/mcp' },
+      loopV4: { url: 'http://127.0.0.1:8080/mcp' },
+      loopV6: { endpoint: 'http://[::1]:8081/mcp' },
+      loopName: { url: 'http://localhost:8082/mcp' },
+    },
+  }));
+  const tsCheck = remoteAdvisoryReport.advisoryChecks?.find((c) => c.id === 'TRAILING_SLASH_REMOTE_URL');
+  const httpCheck = remoteAdvisoryReport.advisoryChecks?.find((c) => c.id === 'NON_LOOPBACK_HTTP_REMOTE_URL');
+  assertCase('detects TRAILING_SLASH_REMOTE_URL', tsCheck?.status === 'WARN' && tsCheck.count === 1);
+  assertCase(
+    'detects NON_LOOPBACK_HTTP_REMOTE_URL while allowing loopback',
+    httpCheck?.status === 'FAIL' && httpCheck.count === 1 && httpCheck.allowedLoopback.length === 3,
+  );
 
   const passed = results.filter((r) => r.ok).length;
   return {

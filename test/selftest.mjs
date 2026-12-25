@@ -7,6 +7,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
+  ADVISORY_CHECKS,
   CHECKS,
   VERSION,
   auditConfig,
@@ -518,3 +519,112 @@ test('CLI --fix-preview outputs repaired Streamable HTTP JSON without mutating s
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('exports ADVISORY_CHECKS with TRAILING_SLASH_REMOTE_URL and NON_LOOPBACK_HTTP_REMOTE_URL', () => {
+  assert.deepEqual(
+    ADVISORY_CHECKS.map((c) => c.id),
+    ['TRAILING_SLASH_REMOTE_URL', 'NON_LOOPBACK_HTTP_REMOTE_URL'],
+  );
+});
+
+test('TRAILING_SLASH_REMOTE_URL warns across url, serverUrl, and endpoint and passes clean URLs', () => {
+  const flagged = auditConfig({
+    mcpServers: {
+      byUrl: { url: 'https://api.example.com/mcp/' },
+      byServerUrl: { serverUrl: 'https://windsurf.example.com/v1/mcp/?mode=read' },
+      byEndpoint: { endpoint: 'https://agent.example.com/mcp/' },
+      cleanPath: { url: 'https://clean.example.com/mcp' },
+      bareOrigin: { url: 'https://origin.example.com/' },
+    },
+  });
+
+  const hits = flagged.findings.filter((f) => f.checkId === 'TRAILING_SLASH_REMOTE_URL');
+  assert.equal(hits.length, 3);
+  assert.ok(hits.every((f) => f.severity === 'medium'));
+  assert.ok(hits.every((f) => f.message.includes('307') && f.message.includes('26/36 = 72.2%')));
+  assert.ok(hits.every((f) => !['cleanPath', 'bareOrigin'].includes(f.server)));
+  assert.equal(
+    hits.find((f) => f.server === 'byServerUrl')?.meta?.canonicalUrl,
+    'https://windsurf.example.com/v1/mcp?mode=read',
+  );
+
+  const advisory = flagged.advisoryChecks.find((c) => c.id === 'TRAILING_SLASH_REMOTE_URL');
+  assert.equal(advisory.status, 'WARN');
+  assert.equal(advisory.count, 3);
+  assert.ok(flagged.warnings.includes('TRAILING_SLASH_REMOTE_URL'));
+  assert.equal(flagged.checksPassed, 9);
+  assert.equal(flagged.checksTotal, 9);
+
+  // Default CLI exit is 0 (WARN) and --fail-on medium exits 1
+  const singleTrailing = JSON.stringify({ mcpServers: { s: { endpoint: 'https://api.example.com/mcp/' } } });
+  const warnRes = runCli(['-', '--format', 'json'], { input: singleTrailing });
+  assert.equal(warnRes.status, 0);
+  const warnReport = JSON.parse(warnRes.stdout);
+  assert.equal(warnReport.verdict, 'WARN');
+  assert.equal(warnReport.score, 90);
+  assert.ok(warnReport.warnings.includes('TRAILING_SLASH_REMOTE_URL'));
+
+  const failRes = runCli(['-', '--fail-on', 'medium'], { input: singleTrailing });
+  assert.equal(failRes.status, 1);
+
+  // Clean config passes with empty warnings
+  const clean = auditConfig({ mcpServers: { ok: { url: 'https://api.example.com/mcp' } } });
+  assert.equal(clean.score, 100);
+  assert.equal(clean.verdict, 'PASS');
+  assert.deepEqual(clean.warnings, []);
+  assert.equal(clean.advisoryChecks.find((c) => c.id === 'TRAILING_SLASH_REMOTE_URL').status, 'PASS');
+});
+
+test('NON_LOOPBACK_HTTP_REMOTE_URL flags remote http:// across url/serverUrl/endpoint and allows loopback hosts', () => {
+  const report = auditConfig({
+    mcpServers: {
+      remoteUrl: { url: 'http://api.example.com/mcp' },
+      remoteServerUrl: { serverUrl: 'http://windsurf.example.com/mcp' },
+      remoteEndpoint: { endpoint: 'http://agent.example.com/mcp' },
+      spoofLocal: { url: 'http://localhost.evil.example/mcp' },
+      spoofLoop: { endpoint: 'http://127.0.0.1.evil.example/mcp' },
+      httpsOk: { endpoint: 'https://secure.example.com/mcp' },
+      loopLocalhost: { url: 'http://localhost:3000/mcp' },
+      loopIpv4: { serverUrl: 'http://127.0.0.1:8080/mcp' },
+      loopIpv6: { endpoint: 'http://[::1]:9000/mcp' },
+    },
+  });
+
+  const httpAdvisory = report.advisoryChecks.find((c) => c.id === 'NON_LOOPBACK_HTTP_REMOTE_URL');
+  assert.equal(httpAdvisory.status, 'FAIL');
+  assert.equal(httpAdvisory.severity, 'high');
+  assert.equal(httpAdvisory.count, 5);
+  assert.equal(httpAdvisory.allowedLoopback.length, 3);
+  assert.deepEqual(
+    httpAdvisory.allowedLoopback.map((entry) => entry.server).sort(),
+    ['loopIpv4', 'loopIpv6', 'loopLocalhost'],
+  );
+  assert.ok(report.warnings.includes('NON_LOOPBACK_HTTP_REMOTE_URL'));
+
+  // No double-counting in core counts.high (each of the 5 remote http:// entries counted once via NON_HTTPS_REMOTE_URL)
+  const coreHigh = report.findings.filter((f) => f.checkId === 'NON_HTTPS_REMOTE_URL' && f.severity === 'high');
+  assert.equal(coreHigh.length, 5);
+
+  // Text & Markdown formatters render triggered advisory checks cleanly
+  const textOut = formatReportText(report);
+  const mdOut = formatReportMarkdown(report);
+  assert.match(textOut, /Remote URL advisory checks:/);
+  assert.match(textOut, /NON_LOOPBACK_HTTP_REMOTE_URL/);
+  assert.match(mdOut, /### Remote URL Advisory Checks/);
+  assert.match(mdOut, /`NON_LOOPBACK_HTTP_REMOTE_URL`/);
+
+  // Loopback-only config passes NON_LOOPBACK_HTTP_REMOTE_URL with empty warnings
+  const loopbackOnly = auditConfig({
+    mcpServers: {
+      l1: { url: 'http://localhost:3000/mcp' },
+      l2: { serverUrl: 'http://127.0.0.1:4000/mcp' },
+      l3: { endpoint: 'http://[::1]:5000/mcp' },
+    },
+  });
+  const loopAdvisory = loopbackOnly.advisoryChecks.find((c) => c.id === 'NON_LOOPBACK_HTTP_REMOTE_URL');
+  assert.equal(loopAdvisory.status, 'PASS');
+  assert.equal(loopAdvisory.count, 0);
+  assert.equal(loopAdvisory.allowedLoopback.length, 3);
+  assert.deepEqual(loopbackOnly.warnings, []);
+});
+
