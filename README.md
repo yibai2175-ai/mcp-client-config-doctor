@@ -67,13 +67,14 @@ When installed globally or via `npm link`, invoke directly as `mcp-client-config
 
 ### Additive Remote URL Advisory Checks (`advisoryChecks` / `warnings`)
 
-In addition to the 9 core checks above (kept 100% backward-compatible in `CHECKS` and `checksTotal: 9`), remote URL entries across `url`, `serverUrl`, `httpUrl`, `baseUrl`, `endpoint`, and URL `args` are evaluated by three deterministic advisory checks:
+In addition to the 9 core checks above (kept 100% backward-compatible in `CHECKS` and `checksTotal: 9`), remote URL entries across `url`, `serverUrl`, `httpUrl`, `baseUrl`, `endpoint`, and URL `args` are evaluated by four deterministic advisory checks:
 
 | Advisory Check ID | Severity | Auto-fix | What It Detects |
 | :--- | :---: | :---: | :--- |
 | `TRAILING_SLASH_REMOTE_URL` | `medium` (`WARN`) | No | Remote MCP URLs with a trailing slash (e.g. `https://.../mcp/`), warning about `307` HTTP downgrade redirects and duplicate sessions observed in `26/36 = 72.2%` of live servers. |
 | `NON_LOOPBACK_HTTP_REMOTE_URL` | `high` (`FAIL`) | No | Non-loopback plaintext `http://` remote MCP URLs (allows `http://localhost`, `http://127.0.0.1`, and `http://[::1]`). Uses core `NON_HTTPS_REMOTE_URL` for score penalty (zero double-counting). |
-| `SSRF_PRIVATE_REMOTE_URL` | `high` (`FAIL`) | No | Remote MCP URLs targeting non-loopback RFC 1918 private space, `169.254.0.0/16` link-local/IMDS, cloud metadata hostnames (`metadata.google.internal`, `metadata.goog`, `instance-data`), RFC 6598 CGNAT (`100.64.0.0/10`), IPv4-mapped IPv6 (`::ffff:0:0/96`, dotted or Node 22 hex), RFC 6052 NAT64 (`64:ff9b::/96`), IPv6 ULA (`fc00::/7`), IPv6 link-local (`fe80::/10`), `0.0.0.0/8`, or `::` (via `classifyBlockedSsrfHost`). Spares explicit dev loopback (`localhost`, `127.0.0.1`, `[::1]`, `*.localhost`) and public hosts. Additive only — does not alter core score or exit code rules. |
+| `SSRF_PRIVATE_REMOTE_URL` | `high` (`FAIL`) | No | Remote MCP URLs targeting non-loopback RFC 1918 private space, `169.254.0.0/16` link-local/IMDS, cloud metadata hostnames (`metadata.google.internal`, `metadata.goog`, `instance-data`, `instance-data.ec2.internal`), RFC 6598 CGNAT (`100.64.0.0/10`), IPv4-mapped IPv6 (`::ffff:0:0/96`, dotted or Node 22 hex), RFC 6052 NAT64 (`64:ff9b::/96`), IPv6 ULA (`fc00::/7`), IPv6 link-local (`fe80::/10`), `0.0.0.0/8`, or `::` (via `classifyBlockedSsrfHost`). Spares explicit dev loopback (`localhost`, `127.0.0.1`, `[::1]`, `*.localhost`) and public hosts. Additive only — does not alter core score or exit code rules. |
+| `SSRF_METADATA_TARGET` | `high` (`FAIL` / `PASS` / `SKIP`) | No | Scans **both** `mcpServers` and `servers` entries (`url`, `serverUrl`, `endpoint`, `httpUrl`, `baseUrl`, URL `args`) **and** URL-bearing or SSRF-relevant `env` values (`MCP_URL`, `OAUTH_ISSUER`, `RESOURCE_URL`, `CALLBACK_URL`, or any `env` string with `http://`/`https://`/cloud-metadata hostnames/IPv4-mapped/NAT64/link-local IPv6, skipping `NO_PROXY`) for IMDS (`169.254.169.254`), cloud metadata hostnames (`metadata.google.internal`, `metadata.goog`, `instance-data`, `instance-data.ec2.internal`), RFC 1918, CGNAT (`100.64.0.0/10`), IPv4-mapped IPv6 (dotted & hex), NAT64 (`64:ff9b::`), IPv6 ULA (`fc00::/7`), link-local (`fe80::/10` + raw/`%25`-encoded zone IDs), `0.0.0.0/8`, and `::` while sparing public hosts and explicit dev loopback (`localhost`, `*.localhost`, `127.0.0.1`, `[::1]`). Exposed alongside `advisorySummary` and `advisoryWarnings`. Additive non-scoring only — does not alter core score or exit code rules. |
 
 ---
 
@@ -267,7 +268,7 @@ Outputs exposed: `score`, `verdict`, `client`, `server-count`, `checks-passed`, 
 ## Free Browser Tool, Production Templates & Implementation Sprint
 
 - **Free Browser Config Doctor (no install):** [MCP Client Config Doctor (EN)](https://yibai2175-ai.github.io/tools/mcp-config-doctor/) · [JP](https://yibai2175-ai.github.io/jp/tools/mcp-config-doctor/)
-- **Live Remote MCP Reference Server (ActionBridge MCP `v2.2.0` / rev `actionbridge-mcp-00071-nc2` — `479` tests passing, `22` live read-only `/mcp` tools, `44` presets + 1-click Markdown Audit Report + shareable `?tool=&preset=&autorun=1` deep links, `5,883` tok / `95/100 PASS` / `BURIED_NORMATIVE_CONSTRAINT`, `30/30` EN/JP browser tools / `60` pages, 24-model `/lab v6.5`, [Glama MCP Connector (`TDQS 4.2/5.0`)](https://glama.ai/mcp/connectors/io.github.yibai2175-ai/actionbridge-mcp)):** `https://actionbridge-mcp-hf3mflzhvq-de.a.run.app/mcp`
+- **Live Remote MCP Reference Server (ActionBridge MCP `v2.2.0` — live rev `actionbridge-mcp-00077-zzk` (`608/608` tests passing) / `main 624a175` (`632/632` tests passing), `22` live read-only `/mcp` tools, `44` presets + 1-click Markdown Audit Report + shareable `?tool=&preset=&autorun=1` deep links, `5,883` tok / `95/100 PASS` / `BURIED_NORMATIVE_CONSTRAINT`, `30/30` EN/JP browser tools / `60` pages, 24-model `/lab v6.5`, [Glama MCP Connector (`TDQS 4.2/5.0`)](https://glama.ai/mcp/connectors/io.github.yibai2175-ai/actionbridge-mcp)):** `https://actionbridge-mcp-hf3mflzhvq-de.a.run.app/mcp`
 - **Pack 06 `v6.0` — 22 Production MCP OAuth 2.1 Server Templates (66 Tools):** [Get Pack 06 `v6.0` on Gumroad — `$19` with code `MCP19`](https://yibai4.gumroad.com/l/wzhtph) (reg. `$29`)
 - **All-Access Bundle v5.0 (Packs 01-06):** [Get All-Access Bundle v5.0 on Gumroad — `$45` with code `BUNDLE45` (`67% OFF`, `$135 → $45`, reg. `$59`)](https://yibai4.gumroad.com/l/hrtmnw)
 - **Done-For-You 48-Hour MCP Audit & OAuth 2.1 Migration Sprint (`$149`):** [Book the 48h Sprint on Gumroad](https://yibai4.gumroad.com/l/tzjabr)
@@ -285,8 +286,8 @@ Related open-source tools by **Yibai Studio / ActionBridge Labs**:
 
 ```bash
 npm run check      # node --check syntax verification
-npm run self-test  # Built-in CLI self-test
-npm test           # 40-test node:test suite
+npm run self-test  # Built-in CLI self-test (17 assertions)
+npm test           # 58-test node:test suite
 ```
 
 ---

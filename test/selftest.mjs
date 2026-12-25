@@ -14,6 +14,7 @@ import {
   auditConfigText,
   classifyBlockedSsrfHost,
   detectClient,
+  evaluateSsrfMetadataTargetAdvisory,
   fixConfigText,
   formatReportMarkdown,
   formatReportText,
@@ -521,10 +522,15 @@ test('CLI --fix-preview outputs repaired Streamable HTTP JSON without mutating s
   }
 });
 
-test('exports ADVISORY_CHECKS with TRAILING_SLASH_REMOTE_URL, NON_LOOPBACK_HTTP_REMOTE_URL, and SSRF_PRIVATE_REMOTE_URL', () => {
+test('exports ADVISORY_CHECKS with TRAILING_SLASH_REMOTE_URL, NON_LOOPBACK_HTTP_REMOTE_URL, SSRF_PRIVATE_REMOTE_URL, and SSRF_METADATA_TARGET', () => {
   assert.deepEqual(
     ADVISORY_CHECKS.map((c) => c.id),
-    ['TRAILING_SLASH_REMOTE_URL', 'NON_LOOPBACK_HTTP_REMOTE_URL', 'SSRF_PRIVATE_REMOTE_URL'],
+    [
+      'TRAILING_SLASH_REMOTE_URL',
+      'NON_LOOPBACK_HTTP_REMOTE_URL',
+      'SSRF_PRIVATE_REMOTE_URL',
+      'SSRF_METADATA_TARGET',
+    ],
   );
 });
 
@@ -775,5 +781,417 @@ test('SSRF_PRIVATE_REMOTE_URL preserves core score, findings, checksTotal, and C
   assert.match(mdOut, /### Remote URL Advisory Checks/);
   assert.match(mdOut, /`SSRF_PRIVATE_REMOTE_URL`/);
 });
+
+// Wave 97 SSRF_METADATA_TARGET additive non-scoring advisory tests (18 tests)
+
+test('SSRF_METADATA_TARGET returns SKIP when no URLs or URL-bearing env vars exist', () => {
+  const report = auditConfig({
+    mcpServers: {
+      stdioOnly: {
+        command: 'npx',
+        args: ['-y', '@modelcontextprotocol/server-memory@0.6.2'],
+        env: { NODE_ENV: 'production', LOG_LEVEL: 'info', PORT: '8080' },
+      },
+    },
+  });
+  const adv = report.advisoryChecks.find((c) => c.id === 'SSRF_METADATA_TARGET');
+  assert.equal(adv.status, 'SKIP');
+  assert.equal(adv.count, 0);
+  assert.equal(adv.evidence.inspectedCount, 0);
+  assert.equal(report.advisorySummary.total, 4);
+  assert.equal(report.advisorySummary.skipped, 1);
+  assert.equal(report.advisorySummary.passed, 3);
+  assert.equal(report.advisorySummary.failed, 0);
+  assert.equal(report.advisorySummary.warned, 0);
+  assert.equal(report.advisorySummary.ssrfStatus, 'SKIP');
+  assert.equal(report.advisoryWarnings.length, 0);
+  assert.deepEqual(report.warnings, []);
+  assert.equal(report.score, 100);
+  assert.equal(report.verdict, 'PASS');
+  assert.ok(!formatReportText(report).includes('SSRF_METADATA_TARGET'));
+  assert.ok(!formatReportMarkdown(report).includes('SSRF_METADATA_TARGET'));
+});
+
+test('SSRF_METADATA_TARGET returns PASS on public HTTPS hosts across mcpServers, servers, and env', () => {
+  const report = auditConfig({
+    mcpServers: {
+      primary: {
+        type: 'http',
+        url: 'https://mcp.example.com/mcp',
+        env: {
+          MCP_URL: 'https://api.example.com/mcp',
+          OAUTH_ISSUER: 'https://auth.example.com',
+          RESOURCE_URL: 'https://resource.example.com/mcp',
+          CALLBACK_URL: 'https://callback.example.com/oauth',
+        },
+      },
+    },
+    servers: {
+      secondary: { serverUrl: 'https://secondary.example.com/mcp' },
+    },
+  });
+  const adv = report.advisoryChecks.find((c) => c.id === 'SSRF_METADATA_TARGET');
+  assert.equal(adv.status, 'PASS');
+  assert.equal(adv.count, 0);
+  assert.equal(adv.evidence.inspectedCount, 6);
+  assert.equal(report.advisorySummary.ssrfStatus, 'PASS');
+  assert.equal(report.advisorySummary.blockedCount, 0);
+  assert.equal(report.advisoryWarnings.length, 0);
+});
+
+test('SSRF_METADATA_TARGET spares explicit dev loopback (localhost, *.localhost, 127.0.0.1, [::1])', () => {
+  const report = auditConfig({
+    mcpServers: {
+      l1: { url: 'http://localhost:3000/mcp' },
+      l2: { serverUrl: 'http://dev.localhost:4000/mcp' },
+      l3: { endpoint: 'http://127.0.0.1:8080/mcp' },
+      l4: { url: 'http://[::1]:9000/mcp' },
+      envDev: {
+        command: 'node',
+        args: ['server.js'],
+        env: {
+          MCP_URL: 'http://localhost:3001/mcp',
+          OAUTH_ISSUER: 'http://auth.localhost:3002',
+          RESOURCE_URL: 'http://127.0.0.1:3003/mcp',
+          CALLBACK_URL: 'http://[::1]:3004/callback',
+        },
+      },
+    },
+  });
+  const adv = report.advisoryChecks.find((c) => c.id === 'SSRF_METADATA_TARGET');
+  assert.equal(adv.status, 'PASS');
+  assert.equal(adv.count, 0);
+  assert.equal(adv.allowedLoopback.length, 8);
+  assert.equal(report.advisorySummary.warnings, 0);
+  assert.deepEqual(report.warnings, []);
+});
+
+test('SSRF_METADATA_TARGET flags IMDS 169.254.169.254 and 169.254.0.0/16 across mcpServers and servers', () => {
+  const report = auditConfig({
+    mcpServers: {
+      a: { url: 'https://169.254.169.254/latest/meta-data' },
+      b: { serverUrl: 'https://169.254.170.2/v2/credentials' },
+      c: { endpoint: 'https://169.254.1.10/mcp' },
+    },
+    servers: {
+      d: { url: 'https://169.254.169.254/mcp' },
+      e: { serverUrl: 'https://169.254.2.2/mcp' },
+      f: { endpoint: 'https://169.254.169.253/mcp' },
+    },
+  });
+  const adv = report.advisoryChecks.find((c) => c.id === 'SSRF_METADATA_TARGET');
+  assert.equal(adv.status, 'FAIL');
+  assert.equal(adv.count, 6);
+  assert.ok(adv.findings.every((f) => f.category === 'imds_link_local'));
+  assert.ok(adv.findings.some((f) => f.surface === 'servers.d.url'));
+  assert.ok(adv.findings.some((f) => f.surface === 'mcpServers.a.url'));
+});
+
+test('SSRF_METADATA_TARGET flags cloud metadata hostnames including instance-data.ec2.internal and spares spoofs', () => {
+  const report = auditConfig({
+    mcpServers: {
+      gcp: { url: 'https://metadata.google.internal/computeMetadata/v1' },
+      gcpDot: { url: 'https://METADATA.GOOGLE.INTERNAL./computeMetadata/v1' },
+      gcpSub: { url: 'https://sub.metadata.google.internal/mcp' },
+      goog: { serverUrl: 'https://metadata.goog/computeMetadata/v1' },
+      inst: { endpoint: 'https://instance-data/latest/meta-data' },
+      ec2: { url: 'https://instance-data.ec2.internal/latest/meta-data' },
+      ec2Dot: { url: 'https://INSTANCE-DATA.EC2.INTERNAL./latest/meta-data' },
+      spoof: { url: 'https://metadata.google.internal.evil.example/mcp' },
+      envClean: {
+        command: 'node',
+        args: ['server.js'],
+        env: { NOTE: 'my-instance-data-export' },
+      },
+    },
+  });
+  const adv = report.advisoryChecks.find((c) => c.id === 'SSRF_METADATA_TARGET');
+  assert.equal(adv.status, 'FAIL');
+  assert.equal(adv.count, 7);
+  assert.ok(adv.findings.every((f) => f.category === 'cloud_metadata'));
+  assert.ok(adv.findings.every((f) => f.server !== 'spoof' && f.server !== 'envClean'));
+  assert.match(classifyBlockedSsrfHost('instance-data.ec2.internal'), /cloud_metadata_host/);
+});
+
+test('SSRF_METADATA_TARGET scans servers-only configs even when mcpServers is missing', () => {
+  const report = auditConfig({
+    servers: {
+      imds: { url: 'https://169.254.169.254/latest/meta-data' },
+      ec2: { serverUrl: 'https://instance-data.ec2.internal/mcp' },
+      ok: { endpoint: 'https://mcp.example.com/mcp' },
+    },
+  });
+  assert.equal(report.findings[0].checkId, 'MISSING_MCPSERVERS_ROOT');
+  assert.equal(report.verdict, 'FAIL');
+  const adv = report.advisoryChecks.find((c) => c.id === 'SSRF_METADATA_TARGET');
+  assert.equal(adv.status, 'FAIL');
+  assert.equal(adv.count, 2);
+  assert.equal(adv.evidence.inspectedCount, 3);
+  assert.equal(report.advisorySummary.ssrfStatus, 'FAIL');
+  assert.equal(report.advisorySummary.blockedCount, 2);
+  assert.ok(report.warnings.includes('SSRF_METADATA_TARGET'));
+});
+
+test('SSRF_METADATA_TARGET scans URL-bearing env keys including bare hosts and host:port', () => {
+  const report = auditConfig({
+    mcpServers: {
+      envSvc: {
+        command: 'node',
+        args: ['server.js'],
+        env: {
+          MCP_URL: 'https://169.254.169.254/mcp',
+          OAUTH_ISSUER: 'metadata.google.internal',
+          RESOURCE_URL: '10.0.0.5:8080/mcp',
+          CALLBACK_URL: '[::ffff:a9fe:a9fe]:80',
+          REDIRECT_URI: 'https://instance-data.ec2.internal/cb',
+          SAFE_URL: 'https://api.example.com/mcp',
+        },
+      },
+    },
+  });
+  const adv = report.advisoryChecks.find((c) => c.id === 'SSRF_METADATA_TARGET');
+  assert.equal(adv.status, 'FAIL');
+  assert.equal(adv.count, 5);
+  assert.ok(adv.findings.every((f) => !f.field.endsWith('SAFE_URL')));
+});
+
+test('SSRF_METADATA_TARGET scans arbitrary env strings for URLs, metadata hosts, mapped/NAT64 IPv6 and spares NO_PROXY', () => {
+  const report = auditConfig({
+    mcpServers: {
+      misc: {
+        command: 'node',
+        args: ['server.js'],
+        env: {
+          CUSTOM_A: 'target=http://169.254.169.254/latest/meta-data',
+          CUSTOM_B: 'fallback=metadata.google.internal',
+          CUSTOM_C: 'addr=::ffff:a9fe:a9fe',
+          CUSTOM_D: 'nat=64:ff9b::169.254.169.254',
+          CUSTOM_E: 'll=fe80::1%eth0',
+          NO_PROXY: '169.254.169.254,metadata.google.internal,localhost,127.0.0.1',
+          SAFE_STR: 'hello-world',
+        },
+      },
+    },
+  });
+  const adv = report.advisoryChecks.find((c) => c.id === 'SSRF_METADATA_TARGET');
+  assert.equal(adv.status, 'FAIL');
+  assert.equal(adv.count, 5);
+  assert.ok(adv.findings.every((f) => !f.field.endsWith('NO_PROXY') && !f.field.endsWith('SAFE_STR')));
+});
+
+test('SSRF_METADATA_TARGET flags RFC 1918 private ranges and spares adjacent public boundaries', () => {
+  const report = auditConfig({
+    mcpServers: {
+      ten: { url: 'https://10.0.0.1/mcp' },
+      oneSevenTwoLow: { url: 'https://172.16.0.1/mcp' },
+      oneSevenTwoHigh: { url: 'https://172.31.255.255/mcp' },
+      oneNineTwo: { url: 'https://192.168.1.1/mcp' },
+      pubLow: { url: 'https://172.15.255.254/mcp' },
+      pubHigh: { url: 'https://172.32.0.1/mcp' },
+    },
+  });
+  const adv = report.advisoryChecks.find((c) => c.id === 'SSRF_METADATA_TARGET');
+  assert.equal(adv.status, 'FAIL');
+  assert.equal(adv.count, 4);
+  assert.ok(adv.findings.every((f) => f.category === 'rfc1918_private'));
+  assert.ok(adv.findings.every((f) => !f.server.startsWith('pub')));
+});
+
+test('SSRF_METADATA_TARGET flags RFC 6598 CGNAT (100.64.0.0/10) and spares 100.63.255.254 and 100.128.0.0', () => {
+  const report = auditConfig({
+    mcpServers: {
+      cgnatLow: { url: 'https://100.64.0.1/mcp' },
+      cgnatHigh: { url: 'https://100.127.255.255/mcp' },
+      edgeLow: { url: 'https://100.63.255.254/mcp' },
+      edgeHigh: { url: 'https://100.128.0.0/mcp' },
+    },
+  });
+  const adv = report.advisoryChecks.find((c) => c.id === 'SSRF_METADATA_TARGET');
+  assert.equal(adv.status, 'FAIL');
+  assert.equal(adv.count, 2);
+  assert.ok(adv.findings.every((f) => f.category === 'cgnat'));
+  assert.ok(adv.findings.every((f) => !f.server.startsWith('edge')));
+});
+
+test('SSRF_METADATA_TARGET flags dotted and hex IPv4-mapped IPv6 and spares public mapped addresses', () => {
+  const report = auditConfig({
+    mcpServers: {
+      dotted: { url: 'https://[::ffff:169.254.169.254]/mcp' },
+      hex: { url: 'https://[::ffff:a9fe:a9fe]/mcp' },
+      expanded: { url: 'https://[0:0:0:0:0:ffff:a9fe:a9fe]/mcp' },
+      mappedLoop: { url: 'https://[::ffff:127.0.0.1]/mcp' },
+      pubMappedDotted: { url: 'https://[::ffff:1.1.1.1]/mcp' },
+      pubMappedHex: { url: 'https://[::ffff:101:101]/mcp' },
+    },
+  });
+  const adv = report.advisoryChecks.find((c) => c.id === 'SSRF_METADATA_TARGET');
+  assert.equal(adv.status, 'FAIL');
+  assert.equal(adv.count, 4);
+  assert.ok(adv.findings.every((f) => f.category === 'ipv4_mapped_ipv6'));
+  assert.ok(adv.findings.every((f) => !f.server.startsWith('pubMapped')));
+});
+
+test('SSRF_METADATA_TARGET flags dotted and hex NAT64 (64:ff9b::) and spares public NAT64 addresses', () => {
+  const report = auditConfig({
+    mcpServers: {
+      natDotted: { url: 'https://[64:ff9b::169.254.169.254]/mcp' },
+      natHex: { url: 'https://[64:ff9b::a9fe:a9fe]/mcp' },
+      natCgnat: { url: 'https://[64:ff9b::100.64.0.1]/mcp' },
+      natRfc1918: { url: 'https://[64:ff9b::10.0.0.1]/mcp' },
+      natLoop: { url: 'https://[64:ff9b::7f00:1]/mcp' },
+      natPublic: { url: 'https://[64:ff9b::101:101]/mcp' },
+    },
+  });
+  const adv = report.advisoryChecks.find((c) => c.id === 'SSRF_METADATA_TARGET');
+  assert.equal(adv.status, 'FAIL');
+  assert.equal(adv.count, 5);
+  assert.ok(adv.findings.every((f) => f.category === 'nat64'));
+  assert.ok(adv.findings.every((f) => f.server !== 'natPublic'));
+});
+
+test('SSRF_METADATA_TARGET flags IPv6 ULA (fc00::/7) and spares fbff::1 / fe00::1 / public IPv6', () => {
+  const report = auditConfig({
+    mcpServers: {
+      fc: { url: 'https://[fc00::1]/mcp' },
+      fd: { url: 'https://[fd12::1]/mcp' },
+      below: { url: 'https://[fbff::1]/mcp' },
+      above: { url: 'https://[fe00::1]/mcp' },
+      pub: { url: 'https://[2001:4860:4860::8888]/mcp' },
+    },
+  });
+  const adv = report.advisoryChecks.find((c) => c.id === 'SSRF_METADATA_TARGET');
+  assert.equal(adv.status, 'FAIL');
+  assert.equal(adv.count, 2);
+  assert.ok(adv.findings.every((f) => f.category === 'ipv6_ula'));
+});
+
+test('SSRF_METADATA_TARGET flags IPv6 link-local (fe80::/10) including raw and %25-encoded zone IDs', () => {
+  const report = auditConfig({
+    mcpServers: {
+      llPlain: { url: 'https://[fe80::1]/mcp' },
+      llHigh: { url: 'https://[febf::1]/mcp' },
+      llRawZone: { url: 'https://[fe80::1%eth0]/mcp' },
+      llPctZone: { url: 'https://[fe80::1%25eth0]/mcp' },
+      llEnv: {
+        command: 'node',
+        args: ['server.js'],
+        env: { MCP_URL: 'https://[fe80::1%25en0]:8080/mcp' },
+      },
+      notLl: { url: 'https://[fec0::1]/mcp' },
+    },
+  });
+  const adv = report.advisoryChecks.find((c) => c.id === 'SSRF_METADATA_TARGET');
+  assert.equal(adv.status, 'FAIL');
+  assert.equal(adv.count, 5);
+  assert.ok(adv.findings.every((f) => f.category === 'ipv6_link_local'));
+  assert.ok(adv.findings.every((f) => f.server !== 'notLl'));
+});
+
+test('SSRF_METADATA_TARGET flags unspecified addresses (0.0.0.0/8, ::) and non-127.0.0.1 loopback', () => {
+  const report = auditConfig({
+    mcpServers: {
+      zero: { url: 'https://0.0.0.0/mcp' },
+      zeroNet: { url: 'https://0.5.6.7/mcp' },
+      unspecV6: { url: 'https://[::]/mcp' },
+      loopAlt: { url: 'https://127.0.0.2/mcp' },
+    },
+  });
+  const adv = report.advisoryChecks.find((c) => c.id === 'SSRF_METADATA_TARGET');
+  assert.equal(adv.status, 'FAIL');
+  assert.equal(adv.count, 4);
+  assert.deepEqual(
+    adv.findings.map((f) => f.server).sort(),
+    ['loopAlt', 'unspecV6', 'zero', 'zeroNet'],
+  );
+});
+
+test('SSRF_METADATA_TARGET coexists cleanly alongside SSRF_PRIVATE_REMOTE_URL', () => {
+  const report = auditConfig({
+    mcpServers: {
+      imds: { url: 'https://169.254.169.254/mcp' },
+      zone: { url: 'https://[fe80::1%25eth0]/mcp' },
+    },
+    servers: {
+      ec2: { url: 'https://instance-data.ec2.internal/mcp' },
+    },
+  });
+  const priv = report.advisoryChecks.find((c) => c.id === 'SSRF_PRIVATE_REMOTE_URL');
+  const meta = report.advisoryChecks.find((c) => c.id === 'SSRF_METADATA_TARGET');
+  assert.equal(priv.status, 'FAIL');
+  assert.equal(priv.count, 1); // Only parseable mcpServers.imds
+  assert.equal(meta.status, 'FAIL');
+  assert.equal(meta.count, 3); // imds + zone ID + servers.ec2
+  assert.ok(report.warnings.includes('SSRF_PRIVATE_REMOTE_URL'));
+  assert.ok(report.warnings.includes('SSRF_METADATA_TARGET'));
+});
+
+test('SSRF_METADATA_TARGET deduplicates identical blocked targets and populates advisorySummary/advisoryWarnings', () => {
+  const adv = evaluateSsrfMetadataTargetAdvisory({
+    mcpServers: {
+      dupEnv: {
+        command: 'node',
+        args: ['server.js'],
+        env: {
+          MCP_URL: 'https://metadata.google.internal/computeMetadata/v1',
+        },
+      },
+    },
+  });
+  assert.equal(adv.status, 'FAIL');
+  assert.equal(adv.count, 1);
+  assert.equal(adv.evidence.blockedTargets.length, 1);
+  assert.equal(adv.evidence.blockedTargets[0].host, 'metadata.google.internal');
+
+  const report = auditConfig({
+    mcpServers: {
+      trailing: { url: 'https://api.example.com/mcp/' },
+      imds: { url: 'https://169.254.169.254/mcp' },
+    },
+  });
+  assert.equal(report.advisorySummary.total, 4);
+  assert.equal(report.advisorySummary.warned, 1);
+  assert.equal(report.advisorySummary.failed, 2);
+  assert.equal(report.advisorySummary.passed, 1);
+  assert.equal(report.advisorySummary.warnings, 3);
+  assert.equal(report.advisorySummary.ssrfStatus, 'FAIL');
+  assert.equal(report.advisorySummary.blockedCount, 1);
+  assert.equal(report.advisoryWarnings.length, 3);
+});
+
+test('SSRF_METADATA_TARGET preserves core score, verdict, checksTotal, and CLI exit code across text/json/md', () => {
+  const payload = JSON.stringify({
+    mcpServers: {
+      cleanEnvSsrf: {
+        command: 'npx',
+        args: ['-y', '@modelcontextprotocol/server-memory@0.6.2'],
+        env: {
+          MCP_URL: 'https://169.254.169.254/latest/meta-data',
+          OAUTH_ISSUER: 'https://instance-data.ec2.internal/oauth',
+          RESOURCE_URL: 'https://[64:ff9b::100.64.0.1]/mcp',
+        },
+      },
+    },
+  });
+  const resJson = runCli(['-', '--format', 'json'], { input: payload });
+  assert.equal(resJson.status, 0);
+  const report = JSON.parse(resJson.stdout);
+  assert.equal(report.score, 100);
+  assert.equal(report.verdict, 'PASS');
+  assert.equal(report.checksTotal, 9);
+  assert.equal(report.checksPassed, 9);
+  assert.equal(report.counts.total, 0);
+  assert.equal(report.advisorySummary.ssrfStatus, 'FAIL');
+  assert.equal(report.advisorySummary.blockedCount, 3);
+  assert.ok(report.advisoryWarnings.some((c) => c.id === 'SSRF_METADATA_TARGET'));
+
+  const resText = runCli(['-'], { input: payload });
+  assert.equal(resText.status, 0);
+  assert.match(resText.stdout, /SSRF_METADATA_TARGET/);
+
+  const resMd = runCli(['-', '--markdown'], { input: payload });
+  assert.equal(resMd.status, 0);
+  assert.match(resMd.stdout, /`SSRF_METADATA_TARGET`/);
+});
+
 
 

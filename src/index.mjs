@@ -155,6 +155,15 @@ export const ADVISORY_CHECKS = Object.freeze([
     cap: 0,
     description: 'Flags remote MCP URLs targeting RFC 1918 private, 169.254.0.0/16 link-local, cloud metadata, RFC 6598 CGNAT (100.64.0.0/10), IPv4-mapped IPv6 (::ffff:0:0/96), RFC 6052 NAT64 (64:ff9b::/96), IPv6 ULA (fc00::/7), link-local (fe80::/10), 0.0.0.0/8, or :: while sparing explicit dev loopback (localhost, 127.0.0.1, [::1], *.localhost) and public hosts.',
   },
+  {
+    id: 'SSRF_METADATA_TARGET',
+    title: 'Metadata/discovery URL or env value points to blocked SSRF target',
+    defaultSeverity: 'high',
+    fixable: false,
+    penalty: 0, // Additive non-scoring advisory check; does not alter core score or exit code rules.
+    cap: 0,
+    description: 'Scans both mcpServers and servers entries (url, serverUrl, endpoint, httpUrl, baseUrl, URL args) and URL-bearing or SSRF-relevant env values for IMDS (169.254.169.254), cloud metadata hostnames (metadata.google.internal, metadata.goog, instance-data, instance-data.ec2.internal), RFC 1918, CGNAT (100.64.0.0/10), IPv4-mapped IPv6 (dotted & hex), NAT64 (64:ff9b::), IPv6 ULA (fc00::/7), link-local (fe80::/10 + zone IDs), 0.0.0.0/8, and :: while sparing public hosts and explicit dev loopback (localhost, *.localhost, 127.0.0.1, [::1]).',
+  },
 ]);
 
 export const DEFAULT_OPTIONS = Object.freeze({
@@ -283,6 +292,7 @@ const CLOUD_METADATA_HOSTS = new Set([
   'metadata.google.internal',
   'metadata.goog',
   'instance-data',
+  'instance-data.ec2.internal',
 ]);
 
 function normalizeHostnameToken(rawHostname) {
@@ -384,7 +394,8 @@ export function classifyBlockedSsrfHost(rawHostname) {
   if (
     CLOUD_METADATA_HOSTS.has(host) ||
     host.endsWith('.metadata.google.internal') ||
-    host.endsWith('.metadata.goog')
+    host.endsWith('.metadata.goog') ||
+    host.endsWith('.instance-data.ec2.internal')
   ) {
     return `cloud_metadata_host:${host}`;
   }
@@ -473,6 +484,261 @@ export function classifyBlockedSsrfHost(rawHostname) {
   }
 
   return null;
+}
+
+const URL_BEARING_ENV_KEY_RE = /(?:URL|URI|ENDPOINT|ISSUER|CALLBACK|REDIRECT|ORIGIN|(?:HTTP|HTTPS|ALL|SOCKS)_PROXY)$/i;
+const NO_PROXY_ENV_KEY_RE = /^no_proxy$/i;
+const EMBEDDED_URL_RE = /(?:https?|wss?):\/\/[^\s"'<>`,;)]+/gi;
+const EMBEDDED_METADATA_HOST_RE = /(?<![a-z0-9.-])((?:[a-z0-9-]+\.)*(?:metadata\.google\.internal|metadata\.goog|instance-data\.ec2\.internal)|instance-data)(?![a-z0-9-])(?!\.[a-z0-9-])/gi;
+const EMBEDDED_IPV6_SSRF_RE = /(?<![a-z0-9])(\[(?:(?:0{1,4}:){5}ffff:|::ffff:|0{0,2}64:ff9b::|fe[89ab][0-9a-f]:|fc[0-9a-f]{2}:|fd[0-9a-f]{2}:)[0-9a-z.:%_-]*\]|(?:(?:0{1,4}:){5}ffff:|::ffff:|0{0,2}64:ff9b::|fe[89ab][0-9a-f]:)[0-9a-f.:]*(?:%(?:25)?[a-z0-9_.-]+)?)/gi;
+const URL_AUTHORITY_FALLBACK_RE = /^(?:https?|wss?):\/\/(?:[^@/?#]*@)?(\[[^\]]+\]|[^:/?#]+)(?::\d+)?(?:[/?#]|$)/i;
+
+function decodePercentZone(hostname) {
+  return String(hostname || '').replace(/%25/gi, '%');
+}
+
+function classifySsrfCategory(reason) {
+  const r = String(reason || '');
+  if (r.startsWith('cloud_metadata_host:')) return 'cloud_metadata';
+  if (r.startsWith('ipv4_mapped_ipv6:')) return 'ipv4_mapped_ipv6';
+  if (r.startsWith('nat64_64_ff9b:')) return 'nat64';
+  if (r.includes('link_local_169_254')) return 'imds_link_local';
+  if (r.includes('rfc6598_cgnat')) return 'cgnat';
+  if (r.includes('rfc1918')) return 'rfc1918_private';
+  if (r.startsWith('ipv6_ula')) return 'ipv6_ula';
+  if (r.startsWith('ipv6_link_local')) return 'ipv6_link_local';
+  if (r.includes('unspecified')) return 'unspecified';
+  if (r.includes('loopback')) return 'loopback';
+  return 'blocked_ssrf';
+}
+
+function extractUrlHostCandidate(rawUrl) {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed) return null;
+  try {
+    const parsedUrl = new URL(trimmed);
+    if (
+      parsedUrl.protocol === 'http:' ||
+      parsedUrl.protocol === 'https:' ||
+      parsedUrl.protocol === 'ws:' ||
+      parsedUrl.protocol === 'wss:'
+    ) {
+      return {
+        hostname: decodePercentZone(parsedUrl.hostname),
+        raw: trimmed,
+      };
+    }
+    return null;
+  } catch {
+    // Node 22 WHATWG URL rejects IPv6 zone IDs (e.g. [fe80::1%eth0] / [fe80::1%25eth0]).
+    const authMatch = trimmed.match(URL_AUTHORITY_FALLBACK_RE);
+    if (authMatch && authMatch[1]) {
+      return {
+        hostname: decodePercentZone(authMatch[1]),
+        raw: trimmed,
+      };
+    }
+    return null;
+  }
+}
+
+function extractBareHostCandidate(rawValue) {
+  const trimmed = String(rawValue || '').trim();
+  if (!trimmed || isPlaceholderValue(trimmed)) return null;
+  if (/^(?:https?|wss?):\/\//i.test(trimmed)) {
+    return extractUrlHostCandidate(trimmed);
+  }
+  const stripped = trimmed.split(/[/?#]/)[0].trim();
+  if (!stripped) return null;
+  const withoutUserinfo = stripped.includes('@') ? stripped.slice(stripped.lastIndexOf('@') + 1) : stripped;
+  if (!withoutUserinfo) return null;
+
+  if (withoutUserinfo.startsWith('[')) {
+    const closeIdx = withoutUserinfo.indexOf(']');
+    if (closeIdx > 1) {
+      return {
+        hostname: decodePercentZone(withoutUserinfo.slice(0, closeIdx + 1)),
+        raw: trimmed,
+      };
+    }
+    return null;
+  }
+
+  const colonCount = (withoutUserinfo.match(/:/g) || []).length;
+  if (colonCount >= 2) {
+    if (/^[0-9a-f:.]+(?:%(?:25)?[a-z0-9_.-]+)?$/i.test(withoutUserinfo)) {
+      return {
+        hostname: decodePercentZone(`[${withoutUserinfo}]`),
+        raw: trimmed,
+      };
+    }
+    return null;
+  }
+
+  const hostOnly = colonCount === 1 ? withoutUserinfo.replace(/:\d+$/, '') : withoutUserinfo;
+  if (!hostOnly || !/^[a-z0-9.-]+$/i.test(hostOnly)) return null;
+  return { hostname: hostOnly, raw: trimmed };
+}
+
+function extractEnvSsrfCandidates(envKey, envValue) {
+  if (typeof envValue !== 'string') return [];
+  const trimmed = envValue.trim();
+  if (!trimmed || isPlaceholderValue(trimmed)) return [];
+  if (NO_PROXY_ENV_KEY_RE.test(envKey)) return [];
+
+  const candidates = [];
+  let matchedUrl = false;
+
+  EMBEDDED_URL_RE.lastIndex = 0;
+  const remainder = trimmed.replace(EMBEDDED_URL_RE, (urlStr) => {
+    const cand = extractUrlHostCandidate(urlStr);
+    if (cand) {
+      matchedUrl = true;
+      candidates.push(cand);
+      return ' ';
+    }
+    return urlStr;
+  });
+
+  EMBEDDED_METADATA_HOST_RE.lastIndex = 0;
+  for (const match of remainder.matchAll(EMBEDDED_METADATA_HOST_RE)) {
+    candidates.push({ hostname: match[1], raw: trimmed });
+  }
+
+  EMBEDDED_IPV6_SSRF_RE.lastIndex = 0;
+  for (const match of remainder.matchAll(EMBEDDED_IPV6_SSRF_RE)) {
+    candidates.push({ hostname: decodePercentZone(match[1]), raw: trimmed });
+  }
+
+  if (!matchedUrl && URL_BEARING_ENV_KEY_RE.test(envKey)) {
+    const bare = extractBareHostCandidate(trimmed);
+    if (bare) {
+      candidates.push(bare);
+    }
+  }
+
+  return candidates;
+}
+
+/**
+ * Evaluate additive, non-scoring SSRF_METADATA_TARGET advisory across BOTH
+ * mcpServers and servers entries (url/serverUrl/endpoint/httpUrl/baseUrl, URL args)
+ * and URL-bearing or SSRF-relevant env values.
+ */
+export function evaluateSsrfMetadataTargetAdvisory(parsed) {
+  const title = 'Metadata/discovery URL or env value points to blocked SSRF target';
+  const findings = [];
+  const allowedLoopback = [];
+  const seenBlocked = new Set();
+  const seenLoopback = new Set();
+  let inspectedCount = 0;
+
+  if (isPlainObject(parsed)) {
+    const containers = [
+      ['mcpServers', parsed.mcpServers],
+      ['servers', parsed.servers],
+    ];
+
+    const inspectCandidate = (serverName, field, candidate) => {
+      if (!candidate || !candidate.hostname) return;
+      const normalizedHost = normalizeHostnameToken(decodePercentZone(candidate.hostname));
+      if (!normalizedHost) return;
+      inspectedCount += 1;
+
+      if (isExplicitDevLoopback(normalizedHost)) {
+        const loopKey = `${field}|${normalizedHost}`;
+        if (!seenLoopback.has(loopKey)) {
+          seenLoopback.add(loopKey);
+          allowedLoopback.push({
+            server: serverName,
+            field,
+            hostname: candidate.hostname,
+            url: candidate.raw,
+          });
+        }
+        return;
+      }
+
+      const ssrfReason = classifyBlockedSsrfHost(candidate.hostname);
+      if (!ssrfReason) return;
+
+      const hitKey = `${field}|${normalizedHost}|${ssrfReason}`;
+      if (seenBlocked.has(hitKey)) return;
+      seenBlocked.add(hitKey);
+
+      const category = classifySsrfCategory(ssrfReason);
+      findings.push({
+        server: serverName,
+        field,
+        surface: field,
+        hostname: candidate.hostname,
+        host: normalizedHost,
+        url: candidate.raw,
+        category,
+        reason: ssrfReason,
+        message: `Server "${serverName}" (${field}) targets SSRF-blocked host "${candidate.hostname}" (${category}: ${ssrfReason}).`,
+        suggestion: `Replace "${candidate.hostname}" with a public HTTPS endpoint (or use explicit dev loopback localhost / *.localhost / 127.0.0.1 / [::1] for local development only).`,
+      });
+    };
+
+    for (const [rootKey, map] of containers) {
+      if (!isPlainObject(map)) continue;
+      for (const [serverName, server] of Object.entries(map)) {
+        if (!isPlainObject(server)) continue;
+
+        for (const urlInfo of getServerUrlFields(server)) {
+          if (isPlaceholderValue(urlInfo.value)) continue;
+          const cand = extractUrlHostCandidate(urlInfo.value);
+          if (cand) {
+            inspectCandidate(serverName, `${rootKey}.${serverName}.${urlInfo.key}`, cand);
+          }
+        }
+
+        if (isPlainObject(server.env)) {
+          for (const [envKey, envVal] of Object.entries(server.env)) {
+            const envCandidates = extractEnvSsrfCandidates(envKey, envVal);
+            for (const cand of envCandidates) {
+              inspectCandidate(serverName, `${rootKey}.${serverName}.env.${envKey}`, cand);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (inspectedCount === 0) {
+    return {
+      id: 'SSRF_METADATA_TARGET',
+      title,
+      status: 'SKIP',
+      severity: 'high',
+      count: 0,
+      maxSeverity: 'none',
+      allowedLoopback: [],
+      findings: [],
+      evidence: { inspectedCount: 0, blockedTargets: [] },
+    };
+  }
+
+  return {
+    id: 'SSRF_METADATA_TARGET',
+    title,
+    status: findings.length > 0 ? 'FAIL' : 'PASS',
+    severity: 'high',
+    count: findings.length,
+    maxSeverity: findings.length > 0 ? 'high' : 'none',
+    allowedLoopback,
+    findings,
+    evidence: {
+      inspectedCount,
+      blockedTargets: findings.map((f) => ({
+        surface: f.surface,
+        host: f.host,
+        category: f.category,
+        reason: f.reason,
+      })),
+    },
+  };
 }
 
 function extractLineCol(text, index) {
@@ -1004,7 +1270,8 @@ function runChecks(parsed, parseResult, options) {
           : 'Add a top-level "mcpServers": { ... } object.',
       },
     );
-    return finalizeReport(findings, { client, serverCount: 0, options });
+    const earlyAdvisoryChecks = buildDefaultAdvisoryChecks(evaluateSsrfMetadataTargetAdvisory(parsed));
+    return finalizeReport(findings, { client, serverCount: 0, options, advisoryChecks: earlyAdvisoryChecks });
   }
 
   if (!isPlainObject(parsed.mcpServers)) {
@@ -1017,7 +1284,8 @@ function runChecks(parsed, parseResult, options) {
         suggestion: 'Replace "mcpServers" with an object keyed by server name.',
       },
     );
-    return finalizeReport(findings, { client, serverCount: 0, options });
+    const earlyAdvisoryChecks = buildDefaultAdvisoryChecks(evaluateSsrfMetadataTargetAdvisory(parsed));
+    return finalizeReport(findings, { client, serverCount: 0, options, advisoryChecks: earlyAdvisoryChecks });
   }
 
   const serverEntries = Object.entries(parsed.mcpServers);
@@ -1618,12 +1886,13 @@ function runChecks(parsed, parseResult, options) {
       allowedLoopback: allowedSsrfLoopback,
       findings: ssrfPrivateHits,
     },
+    evaluateSsrfMetadataTargetAdvisory(parsed),
   ];
 
   return finalizeReport(findings, { client, serverCount, options, advisoryChecks });
 }
 
-function buildDefaultAdvisoryChecks() {
+function buildDefaultAdvisoryChecks(ssrfMetadataCheck = null) {
   return [
     {
       id: 'TRAILING_SLASH_REMOTE_URL',
@@ -1650,6 +1919,17 @@ function buildDefaultAdvisoryChecks() {
       count: 0,
       allowedLoopback: [],
       findings: [],
+    },
+    ssrfMetadataCheck || {
+      id: 'SSRF_METADATA_TARGET',
+      title: 'Metadata/discovery URL or env value points to blocked SSRF target',
+      status: 'SKIP',
+      severity: 'high',
+      count: 0,
+      maxSeverity: 'none',
+      allowedLoopback: [],
+      findings: [],
+      evidence: { inspectedCount: 0, blockedTargets: [] },
     },
   ];
 }
@@ -1685,8 +1965,21 @@ function finalizeReport(findings, { client, serverCount, options, parseError = f
   const checksPassed = CHECKS.length - failingCheckIds.size;
   const resolvedAdvisoryChecks = Array.isArray(advisoryChecks) ? advisoryChecks : buildDefaultAdvisoryChecks();
   const warnings = resolvedAdvisoryChecks
-    .filter((check) => check.status !== 'PASS')
+    .filter((check) => check.status !== 'PASS' && check.status !== 'SKIP')
     .map((check) => check.id);
+  const advisoryWarnings = resolvedAdvisoryChecks.filter((check) => check.status === 'FAIL' || check.status === 'WARN');
+  const ssrfMetadataCheck = resolvedAdvisoryChecks.find((check) => check.id === 'SSRF_METADATA_TARGET') || null;
+  const advisorySummary = {
+    total: resolvedAdvisoryChecks.length,
+    passed: resolvedAdvisoryChecks.filter((check) => check.status === 'PASS').length,
+    failed: resolvedAdvisoryChecks.filter((check) => check.status === 'FAIL').length,
+    warned: resolvedAdvisoryChecks.filter((check) => check.status === 'WARN').length,
+    skipped: resolvedAdvisoryChecks.filter((check) => check.status === 'SKIP').length,
+    warnings: advisoryWarnings.length,
+    ssrfStatus: ssrfMetadataCheck ? ssrfMetadataCheck.status : 'SKIP',
+    inspectedCount: ssrfMetadataCheck?.evidence?.inspectedCount ?? 0,
+    blockedCount: ssrfMetadataCheck?.findings?.length ?? 0,
+  };
 
   return {
     tool: 'mcp-client-config-doctor',
@@ -1703,6 +1996,8 @@ function finalizeReport(findings, { client, serverCount, options, parseError = f
     counts,
     checks: checkSummary,
     advisoryChecks: resolvedAdvisoryChecks,
+    advisorySummary,
+    advisoryWarnings,
     warnings,
     findings,
   };
@@ -2278,7 +2573,7 @@ export function formatReportText(report) {
   }
 
   const flaggedAdvisory = Array.isArray(report.advisoryChecks)
-    ? report.advisoryChecks.filter((c) => c.status !== 'PASS')
+    ? report.advisoryChecks.filter((c) => c.status !== 'PASS' && c.status !== 'SKIP')
     : [];
   if (flaggedAdvisory.length > 0) {
     lines.push('', 'Remote URL advisory checks:');
@@ -2342,7 +2637,7 @@ export function formatReportMarkdown(report) {
   }
 
   const flaggedAdvisory = Array.isArray(report.advisoryChecks)
-    ? report.advisoryChecks.filter((c) => c.status !== 'PASS')
+    ? report.advisoryChecks.filter((c) => c.status !== 'PASS' && c.status !== 'SKIP')
     : [];
   if (flaggedAdvisory.length > 0) {
     const esc = (s) => String(s || '').replace(/\|/g, '\\|').replace(/\n/g, ' ');
@@ -2483,6 +2778,40 @@ export function runSelfTest() {
   assertCase(
     'detects SSRF_PRIVATE_REMOTE_URL while sparing dev loopback and public hosts',
     ssrfCheck?.status === 'FAIL' && ssrfCheck.count === 7 && ssrfCheck.allowedLoopback.length === 1,
+  );
+
+  // Additive SSRF_METADATA_TARGET advisory check across mcpServers, servers, env, and IPv6 zone IDs
+  const ssrfMetaReport = auditConfigText(JSON.stringify({
+    mcpServers: {
+      envImds: {
+        command: 'node',
+        args: ['server.js'],
+        env: {
+          MCP_URL: 'https://169.254.169.254/latest/meta-data',
+          OAUTH_ISSUER: 'https://metadata.google.internal/computeMetadata/v1',
+          RESOURCE_URL: 'https://[64:ff9b::100.64.0.1]/mcp',
+          ZONE_URL: 'https://[fe80::1%25eth0]/mcp',
+          CALLBACK_URL: 'http://localhost:3000/callback',
+          PUBLIC_URL: 'https://mcp.example.com/mcp',
+        },
+      },
+    },
+    servers: {
+      ec2Meta: { serverUrl: 'https://instance-data.ec2.internal/latest/meta-data' },
+      mappedHex: { endpoint: 'https://[::ffff:a9fe:a9fe]/mcp' },
+    },
+  }));
+  const ssrfMetaCheck = ssrfMetaReport.advisoryChecks?.find((c) => c.id === 'SSRF_METADATA_TARGET');
+  assertCase(
+    'detects SSRF_METADATA_TARGET across mcpServers, servers, env, and zone IDs without altering score',
+    ssrfMetaCheck?.status === 'FAIL' &&
+      ssrfMetaCheck.count === 6 &&
+      ssrfMetaCheck.allowedLoopback.length === 1 &&
+      ssrfMetaReport.advisorySummary?.ssrfStatus === 'FAIL' &&
+      ssrfMetaReport.advisorySummary?.blockedCount === 6 &&
+      ssrfMetaReport.advisoryWarnings?.some((c) => c.id === 'SSRF_METADATA_TARGET') &&
+      ssrfMetaReport.score === 100 &&
+      ssrfMetaReport.verdict === 'PASS',
   );
 
   const passed = results.filter((r) => r.ok).length;
